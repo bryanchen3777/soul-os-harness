@@ -13,8 +13,8 @@ Covers (per ticket):
   - control sequence close -> install -> ready -> open, one shot each,
     any non-200 stops (fail-closed, no infinite retry);
   - stop flag + logs under system TEMP (never data/**);
-  - scheduler: \\SoulOS\\SA_Rem_Primary_Daemon, AtLogOn, current user
-    (no SYSTEM), Hidden, Owner-authorization description;
+  - scheduler: \\SoulOS\\SA_Rem_Primary_Daemon, AtStartup, SYSTEM
+    (ServiceAccount, Highest), Hidden, Owner-authorization description;
   - hygiene: no Stop-Process/taskkill/kill, no production ports
     (:8000/:8765/:8766/:8767), no chat/completions billing path, no
     embedded secrets.
@@ -175,11 +175,15 @@ def test_no_embedded_secrets():
 
 def test_register_task_identity_and_trigger():
     text = _read(REGISTER_PS1)
+    code = _code_lines(REGISTER_PS1)
     assert "SA_Rem_Primary_Daemon" in text
     assert "\\SoulOS\\" in text or "\\SoulOS" in text
-    assert "AtLogOn" in text
-    assert "SYSTEM" in text  # referenced only as "no SYSTEM elevation"
-    assert re.search(r"(?i)no.*SYSTEM|without.*SYSTEM|non-?elevat", text) is not None
+    assert "AtStartup" in text
+    assert "AtLogOn" not in code  # AtStartup replaced AtLogOn; prose keeps no AtLogOn
+    assert '"SYSTEM"' in text
+    assert "ServiceAccount" in text
+    assert "Highest" in text
+    assert re.search(r"(?i)-password\s", code) is None  # no hardcoded password
     assert "Hidden" in text
     assert "Authorized by Owner (2026-11-15" in text
 

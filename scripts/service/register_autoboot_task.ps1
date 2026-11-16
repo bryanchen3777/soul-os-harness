@@ -1,7 +1,7 @@
 # register_autoboot_task.ps1 - SA-AUTOBOOT-TASK-1 scheduler registration + audit.
 #
 # Carrier: Windows Task Scheduler, path \SoulOS\SA_Rem_Primary_Daemon,
-# trigger AtLogOn (current user, no elevation to SYSTEM), non-interactive
+# trigger AtStartup (SYSTEM ServiceAccount, runs at boot without logon),
 # background (-WindowStyle Hidden).
 # Description: "Soul OS SA Rem Primary Service - Authorized by Owner (2026-11-15 standing standby order)".
 #
@@ -55,10 +55,10 @@ if ($Audit) {
 
 # -- register / refresh (idempotent) ------------------------------------------------
 $action = New-ScheduledTaskAction -Execute $PSExe -Argument $BootArgs
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$trigger = New-ScheduledTaskTrigger -AtStartup
 $trigger.Enabled = $true
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
 $existing = Get-ScheduledTask -TaskPath $TaskFolder -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
@@ -69,6 +69,6 @@ if ($null -ne $existing) {
 Register-ScheduledTask -TaskPath $TaskFolder -TaskName $TaskName `
     -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
     -Description $TaskDescription | Out-Null
-Write-Host "[sa-autoboot] registered: $TaskFullPath (AtLogOn, user=$env:USERNAME, Hidden, no SYSTEM elevation)."
+Write-Host "[sa-autoboot] registered: $TaskFullPath (AtStartup, user=SYSTEM ServiceAccount, Highest, Hidden)."
 
 exit (Get-TaskAudit)
