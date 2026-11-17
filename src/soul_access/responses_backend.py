@@ -1,4 +1,4 @@
-"""opencode-go Responses native carrier (SA-RESPONSES-NATIVE-1).
+"""Ollama Responses native carrier (SA-RESPONSES-NATIVE-1, voice route).
 
 Pure outbound forwarder for the OpenAI Responses API shape
 (``POST {base_url}/responses``). It carries the caller-supplied request
@@ -38,15 +38,19 @@ from src.interfaces.schema import InterfaceError
 
 
 #: Preset/backend alias the thin ``/responses`` routes are pinned to.
-RESPONSES_PRESET_NAME = "muse-spark-1.3-contributor"
+RESPONSES_PRESET_NAME = "primary"
 
-#: Model the thin ``/responses`` routes accept (must equal the preset name).
-RESPONSES_MODEL = "muse-spark-1.3-contributor"
+#: Model the thin ``/responses`` routes accept (must equal the preset model).
+RESPONSES_MODEL = "deepseek-v4.1-flash:1017"
 
-#: Environment variable holding the opencode-go key (a NAME only here).
-OPENCODE_GO_KEY_REF = "OPENCODE_GO_API_KEY"
+#: Environment variable holding the ollama key (a NAME only here).
+OLLAMA_KEY_REF = "OLLAMA_API_KEY"
 
-#: Upstream path appended to the preset base URL (verbatim, no rewrite).
+#: Back-compat alias (same value; the loader reads ``OLLAMA_KEY_REF``).
+OPENCODE_GO_KEY_REF = OLLAMA_KEY_REF
+
+#: Upstream path suffix appended by ``_responses_url`` when the preset base
+#: URL carries no version prefix (verbatim, no rewrite otherwise).
 RESPONSES_PATH = "/responses"
 
 #: Single timeout in seconds for connect, read, write, and pool alike.
@@ -85,6 +89,15 @@ _INVALID_PARAM_PAT = re.compile(
 )
 
 _LOGGER = logging.getLogger("soul_os.soul_access.responses_backend")
+
+
+#: Opt-in key for thin voice context assembly (SA-THIN-VOICE-ASSEMBLY-1).
+#: A dict body carrying ``{"sa_voice_assemble": True}`` has its ``input``
+#: replaced by the assembled persona → memory → history → current list
+#: (see ``assemble_responses_context``); the key itself is stripped before
+#: forwarding. Bodies without the key ride through byte-verbatim, so the
+#: existing native/stream acceptance behavior is unchanged.
+VOICE_ASSEMBLE_KEY = "sa_voice_assemble"
 
 
 def _fail_closed() -> None:
@@ -185,17 +198,37 @@ def _raise_for_status(status, body_text=None) -> None:
 
 
 def load_opencode_go_key() -> str:
-    """Read the opencode-go key from the environment (name only, never logged).
+    """Read the ollama key from the environment (name only, never logged).
 
     Returns the key string. A missing or empty value is a preset-side
     fault and refuses 500 (the caller never sees whether the variable
     was unset or empty). The returned key travels in the Authorization
     header only; no message built here ever contains it.
     """
-    key = os.environ.get(OPENCODE_GO_KEY_REF)
+    key = os.environ.get(OLLAMA_KEY_REF)
     if not isinstance(key, str) or not key:
         raise InterfaceError(500, "internal", None, _FIXED_500_KEY_MESSAGE)
     return key
+
+
+def _responses_url(base_url: str) -> str:
+    """Join one preset base URL to its Responses endpoint (no guessing).
+
+    ``https://ollama.com`` -> ``https://ollama.com/v1/responses``;
+    a base already ending in ``/v1`` gains exactly ``/responses``;
+    a base already ending in ``/v1/responses`` is used as-is.
+    Comparison is case-insensitive on the suffix only; nothing else is
+    rewritten. Non-string input yields ``""`` (the caller fail-closes).
+    """
+    if not isinstance(base_url, str) or not base_url:
+        return ""
+    base = base_url.rstrip("/")
+    low = base.lower()
+    if low.endswith("/v1/responses"):
+        return base
+    if low.endswith("/v1"):
+        return base + "/responses"
+    return base + "/v1/responses"
 
 
 def _is_stream_request(request_body) -> bool:
@@ -236,7 +269,7 @@ def _forward_stream_request(url, headers, request_body, timeout_obj,
         raise
     except httpx.TimeoutException:
         _LOGGER.info(
-            "ext provider=opencode-go preset=%s status=%s stream=%s",
+            "ext provider=ollama preset=%s status=%s stream=%s",
             RESPONSES_PRESET_NAME, 500, True,
         )
         try:
@@ -246,7 +279,7 @@ def _forward_stream_request(url, headers, request_body, timeout_obj,
         _fail_closed()
     except Exception:
         _LOGGER.info(
-            "ext provider=opencode-go preset=%s status=%s stream=%s",
+            "ext provider=ollama preset=%s status=%s stream=%s",
             RESPONSES_PRESET_NAME, 500, True,
         )
         try:
@@ -264,7 +297,7 @@ def _forward_stream_request(url, headers, request_body, timeout_obj,
         except Exception:
             body_text = ""
         _LOGGER.info(
-            "ext provider=opencode-go preset=%s status=%s stream=%s",
+            "ext provider=ollama preset=%s status=%s stream=%s",
             RESPONSES_PRESET_NAME, resp.status_code, True,
         )
         try:
@@ -297,11 +330,134 @@ def _forward_stream_request(url, headers, request_body, timeout_obj,
             except Exception:
                 pass
             _LOGGER.info(
-                "ext provider=opencode-go preset=%s status=%s stream=%s bytes_sent=%s",
+                "ext provider=ollama preset=%s status=%s stream=%s bytes_sent=%s",
                 RESPONSES_PRESET_NAME, 200, True, bytes_sent,
             )
 
     return (200, _byte_gen(), True)
+
+
+def extract_voice_text(request_body) -> str:
+    """Extract the current voice text from a Responses body (never raises).
+
+    A string ``input`` reads as-is; a list ``input`` reads as the last
+    ``{"role": "user", "content": <str>}`` item's content (Response parts
+    lists ``[{"type": ..., "text": ...}]`` are joined); anything else reads
+    as ``""``. Used for the SAGE-queue snapshot before assembly rewrites
+    ``input``.
+    """
+    try:
+        if not isinstance(request_body, dict):
+            return ""
+        raw = request_body.get("input")
+        if isinstance(raw, str):
+            return raw
+        if isinstance(raw, list):
+            for item in reversed(raw):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("role") != "user":
+                    continue
+                content = item.get("content")
+                if isinstance(content, str) and content:
+                    return content
+                if isinstance(content, list):
+                    parts = [
+                        p.get("text") for p in content
+                        if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    ]
+                    if parts:
+                        return "".join(parts)
+            return ""
+        return ""
+    except Exception:
+        return ""
+
+
+def extract_assistant_text(upstream_data) -> str:
+    """Extract the assistant reply text from an upstream 200 JSON.
+
+    Walks ``output`` message items and joins their ``output_text`` parts.
+    Anything unreadable reads as ``""`` (the SAGE record then carries the
+    user turn only). Never raises, never logs content.
+    """
+    try:
+        if not isinstance(upstream_data, dict):
+            return ""
+        texts = []
+        output = upstream_data.get("output")
+        if not isinstance(output, list):
+            return ""
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "output_text" and isinstance(
+                    part.get("text"), str
+                ):
+                    texts.append(part["text"])
+        return "".join(texts)
+    except Exception:
+        return ""
+
+
+def assemble_responses_context(request_body, *, soul="rem", session_id=None,
+                               history=None, memories=None,
+                               budget_tokens=None):
+    """Assemble thin voice context into the body (opt-in, pre-forward).
+
+    Only acts when ``request_body`` is a dict with a truthy
+    ``VOICE_ASSEMBLE_KEY`` flag; every other body is returned untouched
+    (the verbatim native path is preserved). On opt-in, the current voice
+    text is read from ``input``, the flag key is stripped, and ``input`` is
+    replaced by the builder's persona → memory → history → current list.
+    An unreadable persona degrades to the verbatim path (flag still
+    stripped, ``input`` left as the raw voice text). Never raises: any
+    fault returns the body unassembled.
+    """
+    try:
+        if not isinstance(request_body, dict):
+            return request_body
+        if not request_body.get(VOICE_ASSEMBLE_KEY):
+            return request_body
+        from src.voice import responses_context_builder as _builder
+
+        voice_text = extract_voice_text(request_body)
+        try:
+            kwargs = {}
+            if budget_tokens is not None:
+                kwargs["budget_tokens"] = budget_tokens
+            items, _persona = _builder.build_responses_input(
+                soul=soul,
+                voice_text=voice_text,
+                history=history,
+                memories=memories,
+                **kwargs
+            )
+        except Exception:
+            items = None
+        try:
+            request_body.pop(VOICE_ASSEMBLE_KEY, None)
+        except Exception:
+            pass
+        if items:
+            try:
+                request_body["input"] = items
+            except Exception:
+                pass
+        return request_body
+    except Exception:
+        try:
+            if isinstance(request_body, dict):
+                request_body.pop(VOICE_ASSEMBLE_KEY, None)
+        except Exception:
+            pass
+        return request_body
 
 
 def forward_responses_request(request_body, base_url, api_key, timeout_s=60.0,
@@ -342,7 +498,9 @@ def forward_responses_request(request_body, base_url, api_key, timeout_s=60.0,
     if not isinstance(api_key, str) or not api_key:
         _fail_closed()
     model_normalized = _normalize_model(request_body)
-    url = base_url.rstrip("/") + RESPONSES_PATH
+    url = _responses_url(base_url)
+    if not url:
+        _fail_closed()
     headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
     session_header_present = isinstance(session_id, str) and bool(session_id)
     if session_header_present:
@@ -369,14 +527,14 @@ def forward_responses_request(request_body, base_url, api_key, timeout_s=60.0,
     except InterfaceError:
         raise
     except httpx.TimeoutException:
-        _LOGGER.info("ext provider=opencode-go preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
+        _LOGGER.info("ext provider=ollama preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
         _fail_closed()
     except Exception:
-        _LOGGER.info("ext provider=opencode-go preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
+        _LOGGER.info("ext provider=ollama preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
         _fail_closed()
     if resp.status_code != 200:
         _LOGGER.info(
-            "ext provider=opencode-go preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s",
+            "ext provider=ollama preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s",
             RESPONSES_PRESET_NAME,
             resp.status_code,
             session_header_present,
@@ -389,7 +547,7 @@ def forward_responses_request(request_body, base_url, api_key, timeout_s=60.0,
     except InterfaceError:
         raise
     except Exception:
-        _LOGGER.info("ext provider=opencode-go preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
+        _LOGGER.info("ext provider=ollama preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 500, session_header_present, session_header_injected, model_normalized)
         _fail_closed()
-    _LOGGER.info("ext provider=opencode-go preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 200, session_header_present, session_header_injected, model_normalized)
+    _LOGGER.info("ext provider=ollama preset=%s status=%s session_header_present=%s session_header_injected=%s model_normalized=%s", RESPONSES_PRESET_NAME, 200, session_header_present, session_header_injected, model_normalized)
     return (200, data)

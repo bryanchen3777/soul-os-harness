@@ -22,7 +22,7 @@ Coverage:
   c. valid token but unlisted route refuses 403 with zero upstream calls;
   d. upstream 400 -> 400, 429 -> 429 (fixed copies, upstream text dropped);
   e. upstream 500 / timeout / non-JSON-200 -> 500, zero key leakage;
-  f. non-openai provider (same preset name) -> 404;
+  f. non-ollama provider (same preset name) -> 404;
   g. load_opencode_go_key: missing env -> 500, present -> value, fixed copy.
 """
 
@@ -111,10 +111,10 @@ LIMITED_TOKEN = "resp-native-limited-token"
 TOKEN_DIGEST = digest_of(TOKEN)
 WRONG_DIGEST = digest_of(WRONG_TOKEN)
 LIMITED_DIGEST = digest_of(LIMITED_TOKEN)
-PRESET = "muse-spark-1.3-contributor"
-MODEL = "muse-spark-1.3-contributor"
-BASE_URL = "https://resp-native.invalid/zen/go/v1"
-KEY_REF = "OPENCODE_GO_API_KEY"
+PRESET = "primary"
+MODEL = "deepseek-v4.1-flash:1017"
+BASE_URL = "https://resp-native.invalid"
+KEY_REF = "OLLAMA_API_KEY"
 FAKE_KEY = "resp-native-sandbox-fake-key"
 SOULS = ("rem", "mai", "ruka", "akane", "mahiru")
 SENTINEL = "resp-native-sentinel-key-value"
@@ -137,7 +137,7 @@ NATIVE_UPSTREAM = {
 }
 
 
-def _preset_entries(provider="openai"):
+def _preset_entries(provider="ollama"):
     return [
         {
             "name": PRESET,
@@ -188,7 +188,7 @@ def _limited_registry_raw():
     return raw
 
 
-def _sandbox_files(tmp_path, *, registry=None, provider="openai"):
+def _sandbox_files(tmp_path, *, registry=None, provider="ollama"):
     registry_path = tmp_path / "registry.json"
     presets_path = tmp_path / "presets.json"
     release_path = tmp_path / "release.json"
@@ -320,7 +320,7 @@ def test_resp_native_passthrough_verbatim_all_souls(
     # Exactly one upstream call, carrying the body verbatim.
     assert len(_FakeClient.calls) == 1
     outgoing = _FakeClient.calls[0]
-    assert outgoing["url"] == BASE_URL + "/responses"
+    assert outgoing["url"] == BASE_URL + "/v1/responses"
     assert outgoing["headers"]["Authorization"] == "Bearer " + FAKE_KEY
     assert outgoing["headers"]["Content-Type"] == "application/json"
     assert outgoing["json"] == sent
@@ -424,13 +424,13 @@ def test_resp_native_upstream_non_json_200_maps_500(_fake_upstream, tmp_path):
     assert FAKE_KEY not in response.text
 
 
-# -- f. non-openai provider refuses 404 ----------------------------------------
+# -- f. non-ollama provider refuses 404 ---------------------------------------
 
-def test_resp_native_non_openai_preset_refuses_404_zero_upstream(
+def test_resp_native_non_ollama_preset_refuses_404_zero_upstream(
     _fake_upstream, tmp_path
 ):
     registry_path, presets_path, release_path = _sandbox_files(
-        tmp_path, provider="ollama"
+        tmp_path, provider="openai"
     )
     app = _build_app(registry_path, presets_path, release_path)
     response = _post_responses(app, "rem", TOKEN, _native_body())

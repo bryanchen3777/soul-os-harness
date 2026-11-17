@@ -100,10 +100,10 @@ OWNER = "resp-stream-owner"
 SCOPE = "owner_private"
 TOKEN = "resp-stream-sandbox-token"
 TOKEN_DIGEST = digest_of(TOKEN)
-PRESET = "muse-spark-1.3-contributor"
-MODEL = "muse-spark-1.3-contributor"
-BASE_URL = "https://resp-stream.invalid/zen/go/v1"
-KEY_REF = "OPENCODE_GO_API_KEY"
+PRESET = "primary"
+MODEL = "deepseek-v4.1-flash:1017"
+BASE_URL = "https://resp-stream.invalid"
+KEY_REF = "OLLAMA_API_KEY"
 FAKE_KEY = "resp-stream-sandbox-fake-key"
 SECRET = "sk-stream-secret-abc123"
 UPSTREAM_NO = "upstream-says-no-stream-marker"
@@ -115,7 +115,7 @@ CHUNK_B = b"data: [DONE]\n\n"
 NATIVE_UPSTREAM = {"id": "resp-stream-0001", "object": "response", "model": MODEL}
 
 
-def _preset_entries(provider="openai"):
+def _preset_entries(provider="ollama"):
     return [
         {
             "name": PRESET,
@@ -160,7 +160,7 @@ def _registry_raw(token_digest=TOKEN_DIGEST):
     }
 
 
-def _sandbox_files(tmp_path, *, registry=None, provider="openai"):
+def _sandbox_files(tmp_path, *, registry=None, provider="ollama"):
     registry_path = tmp_path / "registry.json"
     presets_path = tmp_path / "presets.json"
     release_path = tmp_path / "release.json"
@@ -371,7 +371,7 @@ def test_stream_success_passthrough_bytes_and_no_json(_fake_upstream):
     assert _FakeClient.calls == []
     outgoing = _FakeClient.stream_calls[0]
     assert outgoing["method"] == "POST"
-    assert outgoing["url"] == BASE_URL + "/responses"
+    assert outgoing["url"] == BASE_URL + "/v1/responses"
     assert outgoing["headers"]["Authorization"] == "Bearer " + FAKE_KEY
     assert outgoing["json"] == body
     assert outgoing["json"]["stream"] is True

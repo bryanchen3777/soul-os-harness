@@ -102,7 +102,7 @@ assert THIN_PORT == EXTERNAL_PORT
 #: ``configs/sa/presets.json``). Re-read and compared on every start;
 #: any drift refuses startup. Lowercase hex, ``hashlib.sha256().hexdigest()``.
 REGISTRY_SHA256 = "28518258405911c396e3aa3f4ec49f2bf7de95a31fd5dd3cd0884120d8872276"
-PRESETS_SHA256 = "36e985713094c91031685a025ee8c6222d6dcb6e2c2603eb8b4c5aa946b460f4"
+PRESETS_SHA256 = "603abb6d09079d5d943fd5c446455ffdbc3c74e704ed27ba4b6d95da5d545f7c"
 
 #: Production config defaults (same files the gateway carrier loads).
 REGISTRY_DEFAULT = _REPO_ROOT / "configs" / "sa" / "registry.json"
@@ -778,15 +778,66 @@ def mount_control_route(app, control):
     return route
 
 
+#: Think-off prerequisite for the thin ``/responses`` route below
+#: (SA-THIN-VOICE-ASSEMBLY-1 replay note): the route calls
+#: ``thin_scrubbed_responses_body`` unconditionally and the ticket's own
+#: tests import ``THIN_THINK_OFF_KEYS`` + ``thin_scrubbed_responses_body``,
+#: so the deny list and the two copy-on-strip helpers ride along here.
+#: Origin: PERF-SA-STREAM-001 (still unmerged; only this scrub trio is
+#: transplanted -- its first-byte-retry / chunk-split helpers are NOT).
+#: Explicit think-off deny list: client-supplied top-level keys that would
+#: otherwise ride the shim passthrough verbatim into the upstream payload.
+#: Any key here is dropped before the upstream POST so the provider never
+#: spends time thinking on the voice path. Strip-only by design.
+THIN_THINK_OFF_KEYS = frozenset({
+    "reasoning",
+    "reasoning_effort",
+    "reasoning_max_tokens",
+    "thinking",
+    "think",
+    "enable_thinking",
+    "thought",
+    "show_reasoning",
+    "include_reasoning",
+})
+
+
+def strip_thin_thinking_params(passthrough):
+    """Drop think-inducing keys from one passthrough/body mapping (copy-on-strip).
+
+    Returns ``None`` for ``None`` and returns non-dict input untouched, so a
+    missing/odd passthrough reads exactly as before. When no denied key is
+    present the ORIGINAL object is returned (zero behavior delta, identity
+    preserved); otherwise a shallow copy minus ``THIN_THINK_OFF_KEYS`` is
+    returned and the input is never mutated.
+    """
+    if passthrough is None or not isinstance(passthrough, dict):
+        return passthrough
+    if not THIN_THINK_OFF_KEYS.intersection(passthrough.keys()):
+        return passthrough
+    return {k: v for k, v in passthrough.items() if k not in THIN_THINK_OFF_KEYS}
+
+
+def thin_scrubbed_responses_body(body):
+    """Scrub one Responses request body for the native forward (copy-on-strip).
+
+    Non-dict bodies (list/str/None/...) ride through untouched -- the native
+    carrier serves them verbatim on the classic path. Dict bodies lose the
+    ``THIN_THINK_OFF_KEYS`` entries (same deny list as the chat path); clean
+    dicts return the identical object.
+    """
+    return strip_thin_thinking_params(body)
+
+
 def mount_responses_route(app, registry, loader):
     """Register the native Responses routes (SA-RESPONSES-NATIVE-1, additive).
 
-    Mounts one exact ``POST /{soul}/muse-spark-1.3-contributor/v1/responses``
+    Mounts one exact ``POST /{soul}/primary/v1/responses``
     route per soul (rem/mai/ruka/akane/mahiru) on the given app, ahead of
     the catch-all. Each request is admitted in order: Bearer extract (401),
     authenticate (401), resolve_route (404), agent-map check (500),
     preset load (404 unknown preset / 500 broken or missing key), provider
-    + name + model pin (non-openai or non-native model -> 404),
+    + name + model pin (non-ollama or non-native model -> 404),
     authorize_route (403), body read (400), then the body is forwarded
     VERBATIM via ``responses_backend.forward_responses_request`` and the
     upstream JSON is returned VERBATIM. A truthy ``stream`` flag instead
@@ -801,6 +852,7 @@ def mount_responses_route(app, registry, loader):
 
     from fastapi.responses import JSONResponse
     from fastapi.responses import StreamingResponse
+    from fastapi import BackgroundTasks
     from fastapi.routing import APIRoute
 
     from src.external_gateway.openai_shim import to_error
@@ -912,7 +964,7 @@ def mount_responses_route(app, registry, loader):
                 )
             if (
                 getattr(preset_obj, "name", None) != PRESET
-                or getattr(preset_obj, "provider", None) != "openai"
+                or getattr(preset_obj, "provider", None) != "ollama"
                 or getattr(preset_obj, "model", None)
                 != _responses_backend.RESPONSES_MODEL
             ):
@@ -948,6 +1000,37 @@ def mount_responses_route(app, registry, loader):
                         400, "invalid_request_error", "Invalid request."
                     ),
                 )
+            # SA-THIN-VOICE-ASSEMBLY-1: opt-in server-side voice assembly.
+            # The caller sends only the current voice text (+ session_id via
+            # the x-opencode-session header); the server prepends the full
+            # persona, memory conclusions, and filtered history. Bodies
+            # without the opt-in flag ride through byte-verbatim (existing
+            # native/stream behavior unchanged). The SAGE snapshot is taken
+            # from the raw body BEFORE assembly rewrites ``input``.
+            try:
+                voice_opted_in = isinstance(body, dict) and bool(
+                    body.get(_responses_backend.VOICE_ASSEMBLE_KEY)
+                )
+            except Exception:
+                voice_opted_in = False
+            try:
+                clean_voice_text = _responses_backend.extract_voice_text(body)
+            except Exception:
+                clean_voice_text = ""
+            if voice_opted_in:
+                try:
+                    body = _responses_backend.assemble_responses_context(
+                        body,
+                        soul=soul,
+                        session_id=(
+                            request.headers.get("x-opencode-session") or None
+                        ),
+                    )
+                except Exception:
+                    pass
+            # PERF-SA-STREAM-001 think-off: drop think-inducing keys from a
+            # copy before the verbatim native forward (upstream default off).
+            body = thin_scrubbed_responses_body(body)
             try:
                 result = _responses_backend.forward_responses_request(
                     body,
@@ -976,6 +1059,47 @@ def mount_responses_route(app, registry, loader):
                 "ext soul=%s preset=%s endpoint=responses status=%s",
                 soul, PRESET, status,
             )
+            # SA-THIN-VOICE-ASSEMBLY-1: queue the clean voice turn for SAGE
+            # sedimentation AFTER the response completes (a response-owned
+            # BackgroundTasks, so the forward chain is never blocked). Voice
+            # opt-in only: existing traffic keeps zero memory writes. The
+            # stream path carries the user turn with an empty assistant side
+            # (collecting chunk text would require a buffering middleman,
+            # which the ticket forbids); the non-stream path carries both.
+            _voice_bg = BackgroundTasks()
+            if voice_opted_in:
+                try:
+                    if not is_stream:
+                        _assistant_text = (
+                            _responses_backend.extract_assistant_text(data)
+                        )
+                    else:
+                        _assistant_text = ""
+                    if clean_voice_text:
+                        from src.voice import (
+                            responses_context_builder as _ctx_builder
+                        )
+                        _voice_session = (
+                            request.headers.get("x-opencode-session") or None
+                        )
+
+                        async def _enqueue_voice_turn():
+                            try:
+                                _ctx_builder.queue_clean_conversation(
+                                    _voice_session,
+                                    soul,
+                                    clean_voice_text,
+                                    _assistant_text,
+                                )
+                            except Exception:
+                                pass
+
+                        # Async closure on purpose: awaited inline on the
+                        # serving/pump loop, never via the worker threadpool
+                        # (the body is a non-blocking queue put).
+                        _voice_bg.add_task(_enqueue_voice_turn)
+                except Exception:
+                    pass
             if is_stream:
                 _payload_gen = data
 
@@ -1005,8 +1129,11 @@ def mount_responses_route(app, registry, loader):
                         "Connection": "keep-alive",
                         "X-Accel-Buffering": "no",
                     },
+                    background=_voice_bg,
                 )
-            return JSONResponse(status_code=status, content=data)
+            return JSONResponse(
+                status_code=status, content=data, background=_voice_bg
+            )
 
         return _responses_endpoint
 
