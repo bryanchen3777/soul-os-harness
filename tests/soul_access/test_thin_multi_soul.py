@@ -531,8 +531,8 @@ def _free_factory(*args, **kwargs):
 def test_multi_soul_e_production_pins_match_and_preflight_passes(tmp_path):
     registry_raw = (_REPO_ROOT / "configs" / "sa" / "registry.json").read_bytes()
     presets_raw = (_REPO_ROOT / "configs" / "sa" / "presets.json").read_bytes()
-    assert hashlib.sha256(registry_raw).hexdigest() == thin_mod.REGISTRY_SHA256
-    assert hashlib.sha256(presets_raw).hexdigest() == thin_mod.PRESETS_SHA256
+    assert thin_mod.pin_hash_matches(registry_raw, thin_mod.REGISTRY_SHA256)
+    assert thin_mod.pin_hash_matches(presets_raw, thin_mod.PRESETS_SHA256)
     registry = json.loads(registry_raw.decode("utf-8"))
     souls = {(r["soul_alias"], r["backend_alias"]) for r in registry["routes"]}
     for soul in ("rem", "mai", "ruka", "akane", "mahiru"):

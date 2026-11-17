@@ -418,8 +418,8 @@ def test_t12_preflight_accepts_pinned_copies(tmp_path):
 def test_t12_production_files_match_pins():
     registry_raw = (_REPO_ROOT / "configs" / "sa" / "registry.json").read_bytes()
     presets_raw = (_REPO_ROOT / "configs" / "sa" / "presets.json").read_bytes()
-    assert hashlib.sha256(registry_raw).hexdigest() == thin_mod.REGISTRY_SHA256
-    assert hashlib.sha256(presets_raw).hexdigest() == thin_mod.PRESETS_SHA256
+    assert thin_mod.pin_hash_matches(registry_raw, thin_mod.REGISTRY_SHA256)
+    assert thin_mod.pin_hash_matches(presets_raw, thin_mod.PRESETS_SHA256)
 
 
 def test_t12_preflight_refuses_drifted_or_missing(tmp_path):
@@ -471,12 +471,14 @@ def test_t12_preflight_marker_refuses_before_schema(monkeypatch, tmp_path):
     monkeypatch.setattr(
         thin_mod,
         "REGISTRY_SHA256",
-        hashlib.sha256(marker_registry.read_bytes()).hexdigest(),
+        hashlib.sha256(
+            thin_mod.read_normalized_bytes(marker_registry)
+        ).hexdigest(),
     )
     monkeypatch.setattr(
         thin_mod,
         "PRESETS_SHA256",
-        hashlib.sha256(good_presets.read_bytes()).hexdigest(),
+        hashlib.sha256(thin_mod.read_normalized_bytes(good_presets)).hexdigest(),
     )
     assert (
         thin_mod.preflight(

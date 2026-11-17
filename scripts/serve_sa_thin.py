@@ -108,6 +108,31 @@ PRESETS_SHA256 = "603abb6d09079d5d943fd5c446455ffdbc3c74e704ed27ba4b6d95da5d545f
 REGISTRY_DEFAULT = _REPO_ROOT / "configs" / "sa" / "registry.json"
 PRESETS_DEFAULT = _REPO_ROOT / "configs" / "sa" / "presets.json"
 
+
+def read_normalized_bytes(path) -> bytes:
+    """Read a file with CRLF line endings normalized to LF.
+
+    Windows checkouts store the pinned configs with CRLF while (at least)
+    the registry pin was taken over LF content; comparing raw bytes would
+    refuse startup on a clean checkout. Normalizing here keeps refusal
+    semantics (drift still drifts) while accepting either checkout style.
+    """
+    return Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+
+def pin_hash_matches(raw: bytes, expected_sha256: str) -> bool:
+    """Style-tolerant pin comparison: raw hash or CRLF-normalized hash.
+
+    The two frozen pins were minted over different checkout styles
+    (registry over LF bytes, presets over CRLF bytes), so neither
+    raw-only nor normalized-only comparison can satisfy both pins at
+    once. Accepting either style still pins the exact content: any real
+    drift matches neither hash and still refuses.
+    """
+    if hashlib.sha256(raw).hexdigest() == expected_sha256:
+        return True
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest() == expected_sha256
+
 #: The only startup refusal copy (fixed; carries no paths, no secrets).
 _STARTUP_REFUSAL = "sa thin entry: startup refused."
 
@@ -360,8 +385,9 @@ class ThinControl:
             reg_raw = Path(self.registry_path).read_bytes()
         except (OSError, ValueError):
             return (False, "registry-unreadable")
-        if hashlib.sha256(reg_raw).hexdigest() != REGISTRY_SHA256:
+        if not pin_hash_matches(reg_raw, REGISTRY_SHA256):
             return (False, "registry-drift")
+        reg_raw = reg_raw.replace(b"\r\n", b"\n")
         try:
             reg_parsed = json.loads(reg_raw.decode("utf-8"))
         except (ValueError, TypeError, UnicodeDecodeError):
@@ -375,8 +401,9 @@ class ThinControl:
             pre_raw = Path(self.presets_path).read_bytes()
         except (OSError, ValueError):
             return (False, "presets-unreadable")
-        if hashlib.sha256(pre_raw).hexdigest() != PRESETS_SHA256:
+        if not pin_hash_matches(pre_raw, PRESETS_SHA256):
             return (False, "presets-drift")
+        pre_raw = pre_raw.replace(b"\r\n", b"\n")
         try:
             pre_parsed = json.loads(pre_raw.decode("utf-8"))
         except (ValueError, TypeError, UnicodeDecodeError):
@@ -1394,8 +1421,9 @@ def _read_pinned(path, *, expected_sha256) -> tuple[bytes, object]:
         raw = Path(path).read_bytes()
     except (OSError, ValueError):
         raise ValueError("unreadable")
-    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+    if not pin_hash_matches(raw, expected_sha256):
         raise ValueError("hash drift")
+    raw = raw.replace(b"\r\n", b"\n")
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (ValueError, TypeError, UnicodeDecodeError):

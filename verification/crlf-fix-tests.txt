@@ -1,0 +1,9 @@
+SA-THIN-CRLF-NORMALIZATION-1 verification (interpreter: .venv\Scripts\python.exe)
+
+Run 1: .\.venv\Scripts\python.exe -m pytest -q tests/soul_access/test_t12_thin_entry.py tests/soul_access/test_thin_multi_soul.py
+  22 passed in 1.50s
+
+Run 2: .\.venv\Scripts\python.exe -m pytest -q tests/soul_access/test_sa_door_mech.py tests/soul_access/test_t17_recovery.py
+  59 passed in 5.18s
+
+Real preflight on production CRLF checkout (preflight(REGISTRY_DEFAULT, PRESETS_DEFAULT)): rc=0, process exit=0
