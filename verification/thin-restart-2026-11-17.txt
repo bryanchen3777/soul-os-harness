@@ -1,0 +1,34 @@
+# 薄端重啟紀錄 thin-restart-2026-11-17（主線 52063d0 之後）
+
+## 現況（2026-11-17 約 18:03，UTC+8 機器時間）
+
+- 薄端行程 25408（Services／SYSTEM，15:00:47 由排程任務拉起）仍存活，
+  `127.0.0.1:18765` 仍被它佔用（TCP 實連成功）。
+- 但 HTTP 層已死：`POST /internal/sa-thin/control`（帶正確 token 的
+  status／shutdown）、`GET /rem/primary/v1/models`、`GET /` 全部在約
+  97 毫秒內被對端關閉（RemoteDisconnected／連接意外關閉），拿不到任何
+  HTTP 回應。控制面優雅關閉因此無路可走。
+- 卡死發生在 15:00:54（開門成功）之後、前一輪探測之前；不是今晚探針造成的。
+
+## 已執行的核准內停止步驟（無殺行程）
+
+1. `Disable-ScheduledTask SA_Rem_Primary_Daemon` —— 已生效
+  （Settings.Enabled=False，State=Disabled），防止重啟競態。
+2. `Stop-ScheduledTask` 回收執行中實例 —— 守護殼 powershell 24344 已退出，
+   但 Start-Process 拉起的薄端 python 25408 成為孤兒，繼續佔埠。
+3. 停止旗寫不進系統 TEMP（`C:\Windows\Temp\sa-rem-boot\.stop_sa_rem` 受寫入
+   保護擋下；誤寫到使用者 TEMP 的同名檔無作用，已知悉、不動它）。
+
+## 卡點
+
+- 25408 不死、埠不放、新實例起不來（preflight 會因埠被佔而拒絕啟動）。
+- 行程安全鐵律：任何 agent 不得殺行程，無例外。
+- 任務已保持 Disabled，避免排程器重啟迴圈；待裁決後再 Enable＋Start。
+
+## 下一步（待主腦裁決）
+
+- A：主動輪詢等 25408 自然消亡（今日已有 4 次同形自然消亡先例：
+  12:17／12:29／13:47／15:00 守護迴圈皆回報 listener lost），埠一空就
+  Enable＋Start，用新碼重拉並驗門＋語音探針。
+- B：升級請 Bryan 在自己主控台處理（只有真人能動 SYSTEM 行程）。
+- C：主腦若指出遺漏的核准內路徑，照做。
