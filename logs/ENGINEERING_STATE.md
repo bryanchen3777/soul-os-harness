@@ -10598,3 +10598,11 @@ CLI 沙盒快跑在 2026-11-02T02:00Z 槽預告 `PENDING_COHORT`（exit 3）：2
 - 根因（唯讀歸因，未對生產發第二包）：生產 `:8000` 行程啟於 11-14 17:13，早於 ENTRY-FIX-1 的 `_sa_live_route(body: dict)` 修復（11-15 15:59 合入）；舊行程內正式路由把 JSON 判 422，轉發層 `raise_for_status` 即薄端 500。佐證：轉發曾建連生產 `:8000`（TIME_WAIT 殘留）、生產會話零增量（422 擋在處理器之前）。
 - 結論：BLOCKED（探針非 200）。本票 pin 輪替本身已生效（T12 綠）；門開鏈首發須另票：先經 Owner 明示授權重啟 `:8000`（載入已合入之修復），再以新 request_id 重打。本票 request_id 已耗，不得重用。
 - Frozen：除 pin 一行與本節台帳外 src／configs／data 零增量（探針腳本＋sent.json 僅本票新目錄）；未殺行程、未綁生產埠、未寫 data。
+## 0.1.184 VOICE-ROUTING-OLLAMA-V41-FLASH-RECOVER＋SA-THIN-VOICE-ASSEMBLY-1合入（提交317bf00），專項48綠，全庫差分零新增
+- 背景：快模型遷移當時只重啟未提交，磁碟HEAD仍是舊線，測試打新線路 ⇒ 乾淨樹重放45綠／3紅。臥龍裁決選項b（先合入遷移再重驗本票）；重啟禁令成立（磁碟舊線／線上新碼，此刻重啟＝回滾）。
+- 前置票RECOVER：step-1（backend PRESET／MODEL／KEY_REF／_responses_url／日誌provider字串＋presets.json五個別名max_tokens 8→256，與暫存stash blob逐位元IDENTICAL，路由3紅轉綠）；step-2（native 22行／stream 14行測試pin整檔檢出雜湊一致），達48綠／0紅（assembly 11＋native／stream釘選＋overlay，Mavis獨立複驗確認）。
+- 人設口徑：乾淨HEAD personas/agent_rem.md為10877字（髒樹實測11212含他人未提交改動）；測試直接對檔案斷言逐位元一致；Owner人格完整優先，提示詞疊加完整送出、不減肥。
+- 全庫回歸（乾淨樹，.venv Python 3.11.15，Tee落檔verification/full-regression-2026-11-17-clean.txt）：33 failed、9598 passed、31 skipped、32 subtests，1041.64s。失敗集合以基線隔離worktree（d379a4f，前一提交）同批重跑逐項核對：非T20十四項（infra探針守衛3＋spawn守衛2＋T12 pin 2＋t1_bridge 1＋pattern-kill守衛1＋budget 3＋e5_schema 1＋multi_soul E pin 1）與T20十九項，基線同為33 fail且逐名相同 ⇒ 本票0新增失敗（其中T12／multi_soul E pin紅為基線既有漂移，非本票引入）。
+- 紀錄頁：事件voice-routing-ollama-v41-flash-recover已同步SUCCESS（首寫即上頁；換字重送被冪等跳過致標記錯位，原文重送對齊後通過；journal verified=false為腳本常態）。
+- 待辦：Owner已明示重啟授權（「該重啟就重啟」）⇒ 臥龍禁令條件三滿足， Standard三步重啟上線＋對門和日誌；語音探針待Bryan打一發回報（通／首字／味道）。
+- Frozen：除授權之改名pin＋拼裝邏輯（opt-in旗標，無旗標流量零行為變更）外，Agency四階段／TriggerEnvelope／InnerLifeEvent／四handlers／SAGE寫入、生命週期四態與投影裝飾、記憶規則、衰減、cohorts、放行順序不變；未殺行程、未task_stop服務殼、未綁生產埠；data唯讀（CLI沙盒自建temp）。
