@@ -1,0 +1,20 @@
+# 薄端上線紀錄 thin-online-2026-11-17（SA-THIN-CRLF-NORMALIZATION-1 之後）
+
+## 修復
+- 提交 adea891：啟動指紋改為風格相容比對（raw 或 CRLF→LF 任一命中），
+  釘選常數未動，configs/sa 未動。
+- 偏離主腦工單字面（純正規化）的原因：兩條凍結釘選基準風格不一致
+  （registry＝LF 基準、presets＝CRLF 基準），純正規化必壞其一；
+  雙命中仍釘死精確內容，真漂移兩邊都對不上照樣拒絕。
+- 獨立重驗（.venv）：T12＋multi_soul 22 passed；door_mech＋t17 59 passed；
+  真實 preflight exit=0。
+
+## 重拉（Owner 授權，官方排程路徑）
+- 18:41:19 launching thin entry；18:41:22 LISTENING＋models-static OK；
+  close／install／ready／open 四門全 200；door open，進入 guard loop。
+- 控制檔：run_id=cb560dba7e6e431db7166db5c5097895（≠舊 eb8e218a…），pid=6056。
+- 控制面 POST status → 200，state=serving，run_id 一致。
+- 薄端現跑磁碟新碼（含拼裝＋CRLF 修復），門開。
+
+## 待辦
+- 語音探針（200／首字／味道）需 Bryan 持鑰匙在其視窗打。
