@@ -39,6 +39,7 @@ import logging
 from typing import Any, NamedTuple
 
 from src.external_gateway.app import ChatBackend
+from src.external_gateway.openai_shim import FISH_EXTRA_KEYS
 from src.external_gateway.preset import Preset
 from src.interfaces.schema import InterfaceError
 
@@ -134,9 +135,17 @@ class BackendReply(NamedTuple):
 
 
 def _merge_passthrough(payload: dict, passthrough: Any) -> dict:
-    """Unpack the shim passthrough into the upstream payload verbatim."""
+    """Unpack the shim passthrough into the upstream payload verbatim.
+
+    Second line of defence for Fish Audio client metadata: even if a
+    ``passthrough`` mapping containing ``FISH_EXTRA_KEYS`` is handed in
+    directly (bypassing ``parse_chat_request``), those keys are dropped
+    here and never reach the upstream provider.
+    """
     if passthrough:
-        payload.update(dict(passthrough))
+        for k, v in dict(passthrough).items():
+            if k not in FISH_EXTRA_KEYS:
+                payload[k] = v
     return payload
 
 

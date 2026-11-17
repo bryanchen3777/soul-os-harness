@@ -70,6 +70,11 @@ _CODE = "invalid_request_error"
 # request body rides verbatim in ``InternalReq.passthrough`` (never a 400).
 _PARSED_KEYS = frozenset({"model", "messages", "temperature", "max_tokens", "stop", "stream"})
 
+#: Fish Audio client metadata that must never ride the passthrough to the
+#: upstream LLM: unknown top-level keys would otherwise be forwarded verbatim
+#: and rejected with a provider 400, and the identifiers must not enter logs.
+FISH_EXTRA_KEYS = frozenset({"session_id", "user_id", "fishaudio_extra_body"})
+
 _MSG_MAX_COUNT = 128
 
 #: Total-only DoS guard for the message array: canonical JSON bytes of the
@@ -259,6 +264,10 @@ def parse_chat_request(d: Mapping) -> InternalReq:
     ``InternalReq.passthrough`` (a snapshot copy) and re-emitted by
     ``to_raw_request`` / the backend unpacked into the upstream payload.
     Non-string top-level keys stay 400 (no repr leak).
+
+    Fish Audio client metadata (``FISH_EXTRA_KEYS``) is stripped here: it
+    never enters ``passthrough`` and is never logged (this function logs
+    nothing at all).
     """
     if not isinstance(d, Mapping):
         _bad(None)
@@ -278,7 +287,7 @@ def parse_chat_request(d: Mapping) -> InternalReq:
     temperature = _check_temperature(d["temperature"]) if "temperature" in d else 0.5
     max_tokens = _check_max_tokens(d["max_tokens"]) if "max_tokens" in d else 512
     stop = _check_stop(d["stop"]) if "stop" in d else None
-    extra = {k: d[k] for k in d.keys() if k not in _PARSED_KEYS}
+    extra = {k: d[k] for k in d.keys() if k not in _PARSED_KEYS and k not in FISH_EXTRA_KEYS}
     try:
         # Snapshot: later mutation of the caller's body must not move the
         # request already admitted. Exotic non-copyable values fall back
