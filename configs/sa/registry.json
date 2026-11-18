@@ -241,6 +241,41 @@
       "scope": "owner_private",
       "allow_persistent_memory": true,
       "credential_sha256": "c6c526ca3b7360fb91c2190e8b68c0c500b5f45c227affde82daf78f78e3809f"
+    },
+    {
+      "client_id": "client-fishaudio-01",
+      "principal_id": "bryan",
+      "purpose": "interactive",
+      "allowed_routes": [
+        "rem/primary",
+        "rem/minimax-m3.1-flash",
+        "rem/glm-5.3-flash",
+        "rem/mimo-v2.6-flash",
+        "rem/muse-spark-1.3-contributor",
+        "mai/primary",
+        "mai/minimax-m3.1-flash",
+        "mai/glm-5.3-flash",
+        "mai/mimo-v2.6-flash",
+        "mai/muse-spark-1.3-contributor",
+        "ruka/primary",
+        "ruka/minimax-m3.1-flash",
+        "ruka/glm-5.3-flash",
+        "ruka/mimo-v2.6-flash",
+        "ruka/muse-spark-1.3-contributor",
+        "akane/primary",
+        "akane/minimax-m3.1-flash",
+        "akane/glm-5.3-flash",
+        "akane/mimo-v2.6-flash",
+        "akane/muse-spark-1.3-contributor",
+        "mahiru/primary",
+        "mahiru/minimax-m3.1-flash",
+        "mahiru/glm-5.3-flash",
+        "mahiru/mimo-v2.6-flash",
+        "mahiru/muse-spark-1.3-contributor"
+      ],
+      "scope": "owner_private",
+      "allow_persistent_memory": true,
+      "credential_sha256": "809941c43c59df97e86368291fc9c247f8501167eeb74d9d7210880e90a29bb8"
     }
   ]
 }

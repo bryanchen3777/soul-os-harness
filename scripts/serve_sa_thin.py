@@ -101,7 +101,7 @@ assert THIN_PORT == EXTERNAL_PORT
 #: Pinned e351541 content hashes (``configs/sa/registry.json`` +
 #: ``configs/sa/presets.json``). Re-read and compared on every start;
 #: any drift refuses startup. Lowercase hex, ``hashlib.sha256().hexdigest()``.
-REGISTRY_SHA256 = "28518258405911c396e3aa3f4ec49f2bf7de95a31fd5dd3cd0884120d8872276"
+REGISTRY_SHA256 = "0bc2b327bb61bd41a47a59d9c8bc3ab8d4bef24325ea42b2e1dccbee9eed4b95"
 PRESETS_SHA256 = "603abb6d09079d5d943fd5c446455ffdbc3c74e704ed27ba4b6d95da5d545f7c"
 
 #: Production config defaults (same files the gateway carrier loads).
@@ -1179,6 +1179,332 @@ def mount_responses_route(app, registry, loader):
     return mounted
 
 
+def mount_chat_completions_route(app, registry, loader, *, backend=None,
+                                 soul_live_handler=None, soul_overlay_fn=None):
+    """Register the Fish chat routes (SA-THIN-CHAT-1, additive).
+
+    Mounts one exact ``/{soul}/primary/v1/chat/completions`` route per soul
+    (rem/mai/ruka/akane/mahiru -- the same five as the Responses routes, read
+    off ``RESPONSES_SOULS`` so the set cannot drift and the corrected ticket
+    note holds: yua/megumi/emilia do not exist) on the given app, ahead of
+    the catch-all. Each request is admitted in the same order as the frozen
+    chat catch-all and the Responses routes: Bearer extract (401),
+    authenticate (401), resolve_route (404), agent-map check (500), preset
+    load (404 unknown preset / 500 broken or missing key), authorize_route
+    (403), body read (400). A soul-access-marked body is dispatched to the
+    frozen live-loop helper (same as the catch-all: closed door -> 403 with
+    zero forward); any other body is parsed with ``parse_chat_request`` (400
+    on schema faults), run through the fail-open soul overlay, completed with
+    the injected ``backend`` (default ``PresetRoutingBackend()``, non-streaming
+    upstream), and rendered with ``to_chat_response`` (``stream:false``) or
+    ``iter_chat_sse`` (``stream:true`` -- standard SSE ``text/event-stream``
+    ending in ``data: [DONE]``).
+
+    The caller ``model`` string rides through verbatim into the rendered
+    reply; upstream always runs the soul preset model (a mismatch is only an
+    audit log line, never a refusal). There is no voice assembly and no
+    completions<->responses translation anywhere on this path: without voice
+    markers the upstream text is returned verbatim. ``registry`` is the live
+    ``RegistryProvider`` (read fresh per request); ``loader`` is the
+    ``file_preset_loader`` for the pinned presets file. Returns the five
+    inserted routes (for introspection only; serving never consults them).
+    """
+
+    from fastapi.responses import JSONResponse
+    from fastapi.responses import StreamingResponse
+    from fastapi.routing import APIRoute
+
+    from src.external_gateway.app import _sa_live_dispatch
+    from src.external_gateway.app import _unwrap_reply
+    from src.external_gateway.openai_shim import iter_chat_sse
+    from src.external_gateway.openai_shim import parse_chat_request
+    from src.external_gateway.openai_shim import to_chat_response
+    from src.external_gateway.openai_shim import to_error
+    from src.external_gateway.routing import SOUL_AGENT_MAP
+    from src.interfaces.config import resolve_route
+    from src.interfaces.external_auth import extract_bearer
+    from src.interfaces.identity import authenticate
+    from src.interfaces.identity import authorize_route
+    from src.interfaces.schema import InterfaceError
+    from src.soul_access import responses_backend as _responses_backend
+
+    CHAT_SOULS = _responses_backend.RESPONSES_SOULS
+    PRESET = _responses_backend.RESPONSES_PRESET_NAME
+    carrier = backend if backend is not None else PresetRoutingBackend()
+
+    def _make_endpoint(soul):
+        async def _chat_endpoint(request: Request):
+            req_id = uuid.uuid4().hex
+            if request.scope.get("method", "") != "POST":
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=404",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=404,
+                    content=to_error(404, "route_not_found", "Unknown route."),
+                )
+            try:
+                raw_headers = [
+                    (k.decode("latin-1"), v.decode("latin-1"))
+                    for k, v in (request.scope.get("headers") or [])
+                ]
+            except Exception:
+                raw_headers = []
+            try:
+                token, _headers = extract_bearer(raw_headers)
+            except InterfaceError:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=401",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=401,
+                    content=to_error(401, "unauthorized", "Invalid credentials."),
+                )
+            try:
+                snapshot = registry.current()
+                client = authenticate(token, snapshot)
+            except InterfaceError:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=401",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=401,
+                    content=to_error(401, "unauthorized", "Invalid credentials."),
+                )
+            except Exception:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=401",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=401,
+                    content=to_error(401, "unauthorized", "Invalid credentials."),
+                )
+            try:
+                route = resolve_route(snapshot, soul, PRESET)
+            except InterfaceError:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=404",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=404,
+                    content=to_error(404, "route_not_found", "Unknown route."),
+                )
+            if route.agent_id != SOUL_AGENT_MAP[soul]:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(
+                        500, "invalid_route", "Invalid gateway route configuration."
+                    ),
+                )
+            try:
+                preset_obj = loader(PRESET)
+            except InterfaceError as exc:
+                if exc.status == 404:
+                    _LOGGER.info(
+                        "ext soul=%s preset=%s endpoint=chat status=404",
+                        soul, PRESET,
+                    )
+                    return JSONResponse(
+                        status_code=404,
+                        content=to_error(404, "route_not_found", "Unknown route."),
+                    )
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(
+                        500, "invalid_preset", "Invalid preset configuration."
+                    ),
+                )
+            except Exception:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(
+                        500, "invalid_preset", "Invalid preset configuration."
+                    ),
+                )
+            try:
+                authorize_route(client, route)
+            except InterfaceError:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=403",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content=to_error(403, "forbidden", "Route access is forbidden."),
+                )
+            try:
+                body = await request.json()
+            except Exception:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=400",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=400,
+                    content=to_error(
+                        400, "invalid_request_error", "Invalid request."
+                    ),
+                )
+            # SA-1 soul-access live-loop branch (same as the frozen catch-all):
+            # marked bodies ride the live loop (closed door -> 403, zero
+            # forward); only marker-free bodies take the Fish chat path below.
+            if isinstance(body, dict) and "soul_access_v1" in body:
+                return _sa_live_dispatch(
+                    body,
+                    soul=soul,
+                    preset_name=PRESET,
+                    endpoint="chat/completions",
+                    req_id=req_id,
+                    route=route,
+                    preset_obj=preset_obj,
+                    soul_live_handler=soul_live_handler,
+                    client=client,
+                )
+            try:
+                internal = parse_chat_request(body)
+            except InterfaceError as exc:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=400",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=exc.status,
+                    content=to_error(exc.status, exc.code, exc.message),
+                )
+            # Fish model passthrough audit: the caller string is echoed in the
+            # reply as-is while upstream runs the soul preset model. A
+            # mismatch is never a refusal -- this line only, no value logged.
+            try:
+                _preset_model = getattr(preset_obj, "model", None)
+            except Exception:
+                _preset_model = None
+            if internal.model != _preset_model:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=model-passthrough",
+                    soul, PRESET,
+                )
+            params = {"temperature": internal.temperature, "max_tokens": internal.max_tokens}
+            # Soul OS overlay: fail-open by construction (same as the frozen
+            # catch-all). Any overlay fault degrades to the raw parsed input.
+            overlay_messages = internal.messages
+            try:
+                if soul_overlay_fn is not None:
+                    overlaid = soul_overlay_fn(internal.messages, params)
+                    if overlaid is not None:
+                        om, op = overlaid
+                        if not isinstance(om, tuple):
+                            om = tuple(om)
+                        overlay_messages = om
+                        params = dict(op)
+            except Exception:
+                _LOGGER.warning(
+                    "ext soul=%s preset=%s endpoint=chat status=overlay-degraded",
+                    soul, PRESET,
+                    exc_info=True,
+                )
+                overlay_messages = internal.messages
+                params = {"temperature": internal.temperature, "max_tokens": internal.max_tokens}
+            try:
+                reply = carrier.complete(
+                    route, preset_obj, overlay_messages, params,
+                    passthrough=internal.passthrough,
+                )
+            except InterfaceError as exc:
+                if isinstance(exc.status, int) and 400 <= exc.status < 500:
+                    _LOGGER.info(
+                        "ext soul=%s preset=%s endpoint=chat status=%s",
+                        soul, PRESET, exc.status,
+                    )
+                    return JSONResponse(
+                        status_code=exc.status,
+                        content=to_error(exc.status, exc.code, exc.message),
+                    )
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(500, "internal", "Internal server error."),
+                )
+            except Exception:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(500, "internal", "Internal server error."),
+                )
+            try:
+                text, message_extra, usage = _unwrap_reply(reply)
+            except InterfaceError:
+                _LOGGER.info(
+                    "ext soul=%s preset=%s endpoint=chat status=500",
+                    soul, PRESET,
+                )
+                return JSONResponse(
+                    status_code=500,
+                    content=to_error(500, "internal", "Internal server error."),
+                )
+            _LOGGER.info(
+                "ext soul=%s preset=%s endpoint=chat status=200",
+                soul, PRESET,
+            )
+            if internal.stream:
+                return StreamingResponse(
+                    iter_chat_sse(
+                        text, internal.model,
+                        message_extra=message_extra, usage=usage,
+                    ),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+            return JSONResponse(
+                status_code=200,
+                content=to_chat_response(
+                    text, internal.model,
+                    message_extra=message_extra, usage=usage,
+                ),
+            )
+
+        return _chat_endpoint
+
+    mounted = []
+    for soul in CHAT_SOULS:
+        path = "/%s/%s/v1/chat/completions" % (soul, PRESET)
+        route = APIRoute(
+            path, endpoint=_make_endpoint(soul),
+            methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+        )
+        try:
+            app.routes.insert(0, route)
+        except Exception:
+            try:
+                app.router.routes.insert(0, route)
+            except Exception:
+                pass
+        mounted.append(route)
+    return mounted
+
+
 #: Business pump (SA-DOOR-MECH-FIX-1 D2): a dedicated daemon thread driving
 #: one event loop created at import time. Import time is before the SA-0
 #: test fixture hard-blocks ``socket.socket`` (Windows loop construction
@@ -1636,58 +1962,70 @@ def build_thin_app(registry_path, presets_path, *, release_path=None, _forwarder
     # the SAME ``build_thin_closed_handler`` seam the door-removal mutation
     # patches, so that mutant still admits (RED) instead of being masked by
     # the fast path.
+    backend_reject = PresetRoutingBackend()
+    handler_reject = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=None
+    )
     reject_app = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=None
-        ),
+        backend_reject,
+        soul_live_handler=handler_reject,
         soul_overlay_fn=overlay_rem,
+    )
+    backend_rem = PresetRoutingBackend()
+    handler_rem = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=control
     )
     app_rem = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=control
-        ),
+        backend_rem,
+        soul_live_handler=handler_rem,
         soul_overlay_fn=overlay_rem,
+    )
+    backend_mai = PresetRoutingBackend()
+    handler_mai = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=control
     )
     app_mai = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=control
-        ),
+        backend_mai,
+        soul_live_handler=handler_mai,
         soul_overlay_fn=overlay_mai,
+    )
+    backend_ruka = PresetRoutingBackend()
+    handler_ruka = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=control
     )
     app_ruka = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=control
-        ),
+        backend_ruka,
+        soul_live_handler=handler_ruka,
         soul_overlay_fn=overlay_ruka,
+    )
+    backend_akane = PresetRoutingBackend()
+    handler_akane = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=control
     )
     app_akane = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=control
-        ),
+        backend_akane,
+        soul_live_handler=handler_akane,
         soul_overlay_fn=overlay_akane,
+    )
+    backend_mahiru = PresetRoutingBackend()
+    handler_mahiru = build_thin_closed_handler(
+        release_path=release_path, _forwarder=_forwarder, control=control
     )
     app_mahiru = create_external_app(
         registry,
         loader,
-        PresetRoutingBackend(),
-        soul_live_handler=build_thin_closed_handler(
-            release_path=release_path, _forwarder=_forwarder, control=control
-        ),
+        backend_mahiru,
+        soul_live_handler=handler_mahiru,
         soul_overlay_fn=overlay_mahiru,
     )
     app = app_rem
@@ -1695,8 +2033,23 @@ def build_thin_app(registry_path, presets_path, *, release_path=None, _forwarder
     # (first-segment dispatch sends /{soul}/... to its own app, so each of
     # the five apps carries all five exact paths; the frozen chat catch-all
     # is untouched and still answers everything else).
-    for _soul_app in (app_rem, app_mai, app_ruka, app_akane, app_mahiru):
+    # SA-THIN-CHAT-1: exact Fish chat routes ride every soul app the same
+    # way. The per-app carrier / closed handler / persona overlay are passed
+    # in so the explicit route answers identically to the catch-all it
+    # shadows -- including the SA-marker live-loop branch and the fail-open
+    # overlay.
+    for _soul_app, _backend, _handler, _overlay in (
+        (app_rem, backend_rem, handler_rem, overlay_rem),
+        (app_mai, backend_mai, handler_mai, overlay_mai),
+        (app_ruka, backend_ruka, handler_ruka, overlay_ruka),
+        (app_akane, backend_akane, handler_akane, overlay_akane),
+        (app_mahiru, backend_mahiru, handler_mahiru, overlay_mahiru),
+    ):
         mount_responses_route(_soul_app, registry, loader)
+        mount_chat_completions_route(
+            _soul_app, registry, loader, backend=_backend,
+            soul_live_handler=_handler, soul_overlay_fn=_overlay,
+        )
     if control is not None:
         control.attach(
             provider=registry,
