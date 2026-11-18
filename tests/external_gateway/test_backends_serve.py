@@ -1,4 +1,4 @@
-﻿"""S7-W5 transport carrier tests. Pure offline: monkeypatched httpx only.
+"""S7-W5 transport carrier tests. Pure offline: monkeypatched httpx only.
 
 No real provider call exists anywhere in this file. Every key value here is
 an uppercase hyphenated SENTINEL. ``socket.create_connection`` is
