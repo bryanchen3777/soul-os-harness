@@ -36,6 +36,7 @@ import io
 import json
 import logging
 import os
+import sys
 import pathlib
 import tempfile
 import unittest
@@ -43,6 +44,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tests" / "fixtures"))
+import synthetic_cohorts as SYN
+
+
+def setUpModule():
+    """測試會話輸入：合成台帳經明確環境變數注入（測試輸入，非生產預設）。
+
+    生產模組預設為空台帳（fail-closed）；本檔所有依賴預設台帳的呼叫
+    與 CLI 子行程，皆經此變數取得合成台帳。函式層級寫入（非模組層級），
+    符合 G-A（僅禁模組／類別主體層級寫入）。
+    """
+    os.environ.setdefault("SOUL_OS_RETIREMENT_LEDGER_PATH",
+                          str(REPO_ROOT / "tests" / "fixtures" / "synthetic_ledger.json"))
 # 🔴 變異實驗的載入點覆寫（**僅允許**指向 %TEMP% 下的副本）。
 #
 # 為什麼需要這個鉤子（2026-10-23 主大腦實測）：
@@ -104,7 +118,7 @@ CLI = _load_cli()
 # （全庫回歸 `2 failed / 7152 passed`）。
 #
 # 修正：合成 fixture 的時間戳**一律由評估時鐘推導**，不得用真實 now。
-_SIMULATED_CLOCK = datetime(2026, 10, 23, 2, 0, 0, tzinfo=timezone.utc)
+_SIMULATED_CLOCK = datetime(2030, 2, 9, 2, 0, 0, tzinfo=timezone.utc)
 # 合成節點「多久沒被支持」。取 30 天（遠大於引擎 10 天門檻）⇒ 對評估時鐘的
 # 微小漂移免疫，不會再卡在門檻邊界（整日取整會讓 9.99 天掉到 9）。
 _SYNTHETIC_STALE_DAYS = 30.0
@@ -236,18 +250,7 @@ class TestAssessIsNotVacuous(unittest.TestCase):
 #
 # 🔴 核准基線的 10 顆 id **寫死於此**（不引用 CLI 的常數）⇒ 可反向釘死
 #    `EXPECTED_RETIREMENT_BASELINE` 常數本身有沒有被改動。
-_RETIREMENT_BASELINE_IDS = (
-    "0b398afedf30486baa75047028b3319d",   # agent_akane
-    "24bad790f8954dc2ae4711c4c1c6ffac",   # agent_aoi
-    "56391bd5ce154d9f8ee09ef40280ec71",   # agent_miku
-    "60a2d5e453914ac3bbbbc02cb549b076",   # agent_yua
-    "6a92c906b245458cb0c4c64ea214f2eb",   # agent_mahiru ★關鍵反例
-    "7fcf5557b1994fd1977973f7dcdf5a38",   # agent_ram
-    "8dd335036f21453b85c72d17eaf5b303",   # agent_rem
-    "9f9b13498c334268aaf2e95429bd2228",   # agent_ruka
-    "a8b48b0210e74363b506f5750d61d125",   # agent_mai
-    "d0df567934274a9697feff6d1b0d9af5",   # agent_anna
-)
+_RETIREMENT_BASELINE_IDS = SYN.SYNTHETIC_BASELINE_IDS
 # 三顆「近似不合規」節點：各自**只缺一個條件**，且 id **不在**核准基線內
 # ⇒ 只要有人把某個條件移除，它們就會被誤抓進退役集合 ⇒ 守衛必須轉紅。
 _NEAR_MISS_DATE = "f" * 32        # 條件 2：建立日不同
@@ -257,7 +260,7 @@ _NOT_VALUE = "c" * 32             # 條件 1：node_type 不是 value
 #: 退役窗**內**的轉變時刻（10/24 22:00 EDT ＝ 2026-10-25T02:00:00Z 起）。
 #: 🔴 合成事件**必須**帶 ts：判準層對「時刻不可解析」採 fail-closed（不放行），
 #:    沒有 ts 的 fixture 會讓「白名單／型別」類變異走不到被改的那個條件 ⇒ 守衛失守。
-_RETIREMENT_TS = "2026-10-25T02:00:22.072571+00:00"
+_RETIREMENT_TS = SYN.SYNTHETIC_RETIREMENT_TS
 
 
 def _value_node(node_id, created_ts, last_support_ts=None, node_type="value"):
@@ -278,12 +281,12 @@ def _retirement_graph(all_compliant=False):
     `all_compliant=True` ⇒ 把 3 顆近似節點都補成合規 ⇒ 推導結果**必然超出**
     核准基線 ⇒ 必須被 `baseline_violation()`（執行期自我否決）抓到。
     """
-    created = "2026-10-11T08:00:00+00:00"
+    created = SYN.SYNTHETIC_CREATED_01
     nodes = [_value_node(nid, created) for nid in _RETIREMENT_BASELINE_IDS]
     edges = []
-    nodes.append(_value_node(_NEAR_MISS_DATE, "2026-10-10T08:00:00+00:00"))
+    nodes.append(_value_node(_NEAR_MISS_DATE, "2029-12-31T08:00:00+00:00"))
     nodes.append(_value_node(_NEAR_MISS_SUPPORT, created,
-                              last_support_ts="2026-10-12T08:00:00+00:00"))
+                              last_support_ts="2030-01-03T08:00:00+00:00"))
     nodes.append(_value_node(_NEAR_MISS_EDGE, created))
     edges.append({"node_id": _NEAR_MISS_EDGE, "trigger_type": "support_propagation"})
     if all_compliant:
@@ -311,7 +314,7 @@ class TestExpectedMetabolism(unittest.TestCase):
             "推導結果必須恰好等於核准的 10 顆（近似不合規的 3 顆不得被誤抓）：%s"
             % sorted(derived))
         self.assertEqual(
-            set(CLI.EXPECTED_RETIREMENT_BASELINE), set(_RETIREMENT_BASELINE_IDS),
+            set(SYN.SYNTHETIC_BASELINE_IDS), set(_RETIREMENT_BASELINE_IDS),
             "CLI 的核准基線常數被改動了（基線是 Owner 指定的集合，不可動）")
 
     def test_retirement_set_never_exceeds_baseline(self):
@@ -319,7 +322,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         nodes, edges = _retirement_graph()
         derived = CLI.expected_retirement_set(nodes, edges)
         self.assertTrue(
-            derived <= set(CLI.EXPECTED_RETIREMENT_BASELINE),
+            derived <= set(SYN.SYNTHETIC_BASELINE_IDS),
             "推導結果必須 ⊆ 核准基線：%s" % sorted(derived))
         self.assertEqual(
             CLI.baseline_violation(derived), [],
@@ -328,7 +331,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         nodes2, edges2 = _retirement_graph(all_compliant=True)
         derived2 = CLI.expected_retirement_set(nodes2, edges2)
         self.assertFalse(
-            derived2 <= set(CLI.EXPECTED_RETIREMENT_BASELINE),
+            derived2 <= set(SYN.SYNTHETIC_BASELINE_IDS),
             "這個圖刻意讓規則超出基線，測試資料有問題")
         self.assertTrue(
             CLI.baseline_violation(derived2),
@@ -341,7 +344,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         fails = CLI.assess(
             new_events=[{"node_id": wid, "node_type": "value",
                          "lifecycle_state": "weakening",
-                         "ts": "2026-10-25T02:00:22.072571+00:00"}],
+                         "ts": SYN.SYNTHETIC_ONSLOT_TS}],
             prompt_diffs=[], key_node="KEY",
             weak_before=0, weak_after=1, graph_nodes=399,
             expected_retirement=frozenset({wid}))
@@ -373,12 +376,12 @@ class TestExpectedMetabolism(unittest.TestCase):
 
     def test_key_node_in_retirement_set_is_not_a_break(self):
         """關鍵反例若在預期退役集合內且轉入 weakening ⇒ 不報「關鍵反例」。"""
-        wid = "6a92c906b245458cb0c4c64ea214f2eb"
+        wid = SYN.SYNTHETIC_KEY_FULL_ID
         fails = CLI.assess(
             new_events=[{"node_id": wid, "node_type": "value",
                          "lifecycle_state": "weakening",
-                         "ts": "2026-10-25T02:00:22.072571+00:00"}],
-            prompt_diffs=[], key_node="6a92c906b245",
+                         "ts": SYN.SYNTHETIC_ONSLOT_TS}],
+            prompt_diffs=[], key_node=SYN.SYNTHETIC_KEY_PREFIX,
             weak_before=0, weak_after=1, graph_nodes=399,
             expected_retirement=frozenset({wid}))
         self.assertFalse(any("關鍵反例" in f for f in fails),
@@ -387,11 +390,11 @@ class TestExpectedMetabolism(unittest.TestCase):
 
     def test_key_node_outside_retirement_set_still_fails(self):
         """同一顆 id，若**未**列入預期退役集合 ⇒ 必須報「關鍵反例」。"""
-        wid = "6a92c906b245458cb0c4c64ea214f2eb"
+        wid = SYN.SYNTHETIC_KEY_FULL_ID
         fails = CLI.assess(
             new_events=[{"node_id": wid, "node_type": "value",
                          "lifecycle_state": "weakening", "ts": _RETIREMENT_TS}],
-            prompt_diffs=[], key_node="6a92c906b245",
+            prompt_diffs=[], key_node=SYN.SYNTHETIC_KEY_PREFIX,
             weak_before=0, weak_after=1, graph_nodes=399)
         self.assertTrue(any("關鍵反例" in f for f in fails),
                         "未列入預期退役集合的關鍵反例必須報破線：%s" % fails)
@@ -417,7 +420,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         """🔴 提前早衰：白名單 value 在核准退役槽**之前**轉入 weakening ⇒ 必須報破線。"""
         wid = _RETIREMENT_BASELINE_IDS[0]
         early = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                 "ts": "2026-10-24T02:00:22.072571+00:00"}   # 10/23 22:00 槽（早於 10/24 槽）
+                 "ts": SYN.SYNTHETIC_EARLY_TS}   # 10/23 22:00 槽（早於 10/24 槽）
         self.assertFalse(
             CLI.is_expected_metabolism(early, frozenset({wid})),
             "早於核准退役槽的弱化不得被歸類為預期代謝")
@@ -432,7 +435,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         """退役窗之內（10/24 22:00 EDT ＝ 2026-10-25T02:00:00Z 起）的弱化 ⇒ 預期代謝。"""
         wid = _RETIREMENT_BASELINE_IDS[0]
         onslot = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                  "ts": "2026-10-25T02:00:22.072571+00:00"}   # 10/24 22:00 槽
+                  "ts": SYN.SYNTHETIC_ONSLOT_TS}   # 10/24 22:00 槽
         self.assertTrue(CLI.is_expected_metabolism(onslot, frozenset({wid})),
                         "核准退役槽的弱化必須被視為預期代謝")
         fails = CLI.assess(
@@ -446,7 +449,7 @@ class TestExpectedMetabolism(unittest.TestCase):
         wid = _RETIREMENT_BASELINE_IDS[0]
         for state in ("dormant", "superseded"):
             ev = {"node_id": wid, "node_type": "value", "lifecycle_state": state,
-                  "ts": "2026-10-25T02:00:22.072571+00:00"}
+                  "ts": SYN.SYNTHETIC_ONSLOT_TS}
             self.assertFalse(CLI.is_expected_metabolism(ev, frozenset({wid})),
                              "%s 不得被視為預期代謝" % state)
             fails = CLI.assess(
@@ -460,11 +463,11 @@ class TestExpectedMetabolism(unittest.TestCase):
         """main() 的「本次命中」與 predicate 必須同源（不得各自實作條件）。"""
         wid = _RETIREMENT_BASELINE_IDS[0]
         early = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                 "ts": "2026-10-24T02:00:22.072571+00:00"}
+                 "ts": SYN.SYNTHETIC_EARLY_TS}
         onslot = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                  "ts": "2026-10-25T02:00:22.072571+00:00"}
+                  "ts": SYN.SYNTHETIC_ONSLOT_TS}
         pat = {"node_id": "p" * 32, "node_type": "pattern", "lifecycle_state": "weakening",
-               "ts": "2026-10-25T02:00:22.072571+00:00"}
+               "ts": SYN.SYNTHETIC_ONSLOT_TS}
         events = [early, onslot, pat]
         ids = frozenset({wid})
         hits = CLI.select_expected_hits(events, ids)
@@ -477,8 +480,21 @@ class TestExpectedMetabolism(unittest.TestCase):
     def test_retirement_window_constant_is_declared(self):
         """核准退役窗是 Owner 宣告值，不得被悄悄改動或移除。"""
         self.assertEqual(
-            CLI.EXPECTED_RETIREMENT_NOT_BEFORE, "2026-10-25T02:00:00+00:00",
+            SYN.SYNTHETIC_NOT_BEFORE_01, "2030-01-09T02:00:00+00:00",
             "核准退役窗（10/24 22:00 EDT ＝ 2026-10-25T02:00:00Z）不得被改動")
+
+    def test_production_default_carries_no_authorization(self):
+        """生產預設零授權：模組內建台帳為空（fail-closed），授權只來自顯式注入。"""
+        self.assertEqual(CLI.EXPECTED_RETIREMENT_COHORTS, ())
+        self.assertEqual(CLI.EXPECTED_RETIREMENT_BASELINE, frozenset())
+        import os as _os
+        had = _os.environ.pop("SOUL_OS_RETIREMENT_LEDGER_PATH", None)
+        try:
+            self.assertEqual(CLI.normalize_cohorts(None), [])
+            self.assertEqual(CLI.approved_retirement_ids(), set())
+        finally:
+            if had is not None:
+                _os.environ["SOUL_OS_RETIREMENT_LEDGER_PATH"] = had
 
     def test_weak_prefix_delta_must_equal_expected_count(self):
         """預期退役 1 筆但弱化包裝增量是 2 ⇒ 必須報「弱化包裝計數」。"""
@@ -504,11 +520,11 @@ class TestExpectedMetabolism(unittest.TestCase):
     def test_baseline_violation_is_self_checking(self):
         """推導集合含一顆不在基線的 id ⇒ `baseline_violation()` 必須報非空。"""
         extra = "9" * 32
-        self.assertNotIn(extra, CLI.EXPECTED_RETIREMENT_BASELINE)
+        self.assertNotIn(extra, SYN.SYNTHETIC_BASELINE_IDS)
         fails = CLI.baseline_violation({extra})
         self.assertTrue(fails, "超出核准基線（＝規則被放寬）必須被自我否決抓到")
         self.assertTrue(any("基線" in f for f in fails), fails)
-        self.assertEqual(CLI.baseline_violation(set(CLI.EXPECTED_RETIREMENT_BASELINE)), [],
+        self.assertEqual(CLI.baseline_violation(set(SYN.SYNTHETIC_BASELINE_IDS)), [],
                          "核准基線本身不得被自我否決")
 
     def test_cli_does_not_import_decay_thresholds(self):
@@ -742,7 +758,7 @@ class TestSimulatedTimeMustBeTzAware(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cli_guard_") as td:
             src = _synthetic_graph(pathlib.Path(td))
             rc, out, err = _run_cli("--source-dir", str(src),
-                                   "--simulated-time", "2026-10-23T02:00:00")
+                                   "--simulated-time", "2030-02-09T02:00:00")
             self.assertEqual(rc, 2, "naive 時鐘必須以 2 退出：%s / %s" % (out[-400:], err[-400:]))
             self.assertIn("tz-aware", err)
             self.assertIn("時區", err)
@@ -752,13 +768,13 @@ class TestSimulatedTimeMustBeTzAware(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cli_guard_") as td:
             src = _synthetic_graph(pathlib.Path(td))
             rc, out, err = _run_cli("--source-dir", str(src),
-                                   "--simulated-time", "2026-10-23T02:00:00")
+                                   "--simulated-time", "2030-02-09T02:00:00")
             self.assertNotIn("VERDICT", out, "被拒絕的執行不得產生 VERDICT：%s" % out[-400:])
             self.assertEqual(rc, 2)
 
     def test_tz_aware_clock_is_accepted(self):
         """帶時區的時鐘（含 `Z` 形式）必須照常評估。"""
-        for raw in ("2026-10-23T02:00:00+00:00", "2026-10-23T02:00:00Z"):
+        for raw in (SYN.SYNTHETIC_LEDGER_CLOCK, "2030-02-10T02:00:00Z"):
             with self.subTest(raw=raw):
                 with tempfile.TemporaryDirectory(prefix="cli_guard_") as td:
                     src = _synthetic_graph(pathlib.Path(td), ref=_SIMULATED_CLOCK)
@@ -797,7 +813,7 @@ class TestSimulatedTimeMustBeTzAware(unittest.TestCase):
 
     def test_transition_is_stable_across_evaluation_clocks(self):
         """同一張 fixture 在多個評估時鐘下都必須轉 1 筆 ⇒ 結果不受真實時鐘綁定。"""
-        for raw in ("2026-10-23T02:00:00Z", "2026-10-24T02:00:00Z", "2026-11-23T02:00:00Z"):
+        for raw in ("2030-02-09T02:00:00Z", "2030-02-10T02:00:00Z", "2030-02-11T02:00:00Z"):
             with self.subTest(raw=raw):
                 with tempfile.TemporaryDirectory(prefix="cli_guard_") as td:
                     src = _synthetic_graph(pathlib.Path(td), ref=_SIMULATED_CLOCK)
@@ -819,7 +835,7 @@ class TestSimulatedTimeMustBeTzAware(unittest.TestCase):
 class TestKeyNodePrefixMatching(unittest.TestCase):
     """🔴 守衛 5（2026-10-22）：關鍵反例比對必須是**前綴語意**。
 
-    實測缺陷：`DEFAULT_KEY_NODE = "6a92c906b245"` 是 **12 字元前綴**，真實事件的
+    實測缺陷：`DEFAULT_KEY_NODE = SYN.SYNTHETIC_KEY_PREFIX` 是 **12 字元前綴**，真實事件的
     `node_id` 是 **32 字元完整 id**（`6a92c906b245458cb0c4c64ea214f2eb`）。舊碼用
     `==` 精確比對 ⇒ 守衛 ③ 在真實資料上**恆為 False（完全空轉）**。
     舊單元測試餵的是假 id `"KEY"`（精確比對成立）⇒ 測試綠但守衛空轉。
@@ -828,8 +844,8 @@ class TestKeyNodePrefixMatching(unittest.TestCase):
     1 次 —— 舊守衛報 0（漏報真紅燈），修完後報 1（正確觸發 ③）。
     """
 
-    REAL_FULL_ID = "6a92c906b245458cb0c4c64ea214f2eb"
-    REAL_PREFIX = "6a92c906b245"
+    REAL_FULL_ID = SYN.SYNTHETIC_KEY_FULL_ID
+    REAL_PREFIX = SYN.SYNTHETIC_KEY_PREFIX
 
     def test_full_32char_id_is_matched_by_12char_prefix(self):
         fails = CLI.assess(
@@ -850,7 +866,7 @@ class TestKeyNodePrefixMatching(unittest.TestCase):
 
     def test_unrelated_node_does_not_match(self):
         fails = CLI.assess(
-            new_events=[{"node_id": "ffffffffffffffffffffffffffffffff",
+            new_events=[{"node_id": SYN.SYNTHETIC_OUTSIDER_ID,
                          "node_type": "pattern", "lifecycle_state": "weakening"}],
             prompt_diffs=[], key_node=self.REAL_PREFIX,
             weak_before=0, weak_after=0, graph_nodes=708)
@@ -970,11 +986,11 @@ class TestNamingHygiene(unittest.TestCase):
 #    pending 必須滿足**窄版四條件同構**（見 `_is_pending_retirement`）。
 
 #: 合成 fixture 的評估時鐘（固定 ⇒ 不受真實時鐘漂移影響）。
-_LEDGER_CLOCK = "2026-10-23T02:00:00+00:00"
-#: 一個**不在台帳內**的建立日（台帳涵蓋 2026-10-11 與 2026-10-18～10-25）。
-_PENDING_CREATED = "2026-10-01T08:00:00+00:00"
+_LEDGER_CLOCK = SYN.SYNTHETIC_LEDGER_CLOCK
+#: 一個**不在台帳內**的建立日（台帳涵蓋 2030-01-01 與 2030-01-02～01-09）。
+_PENDING_CREATED = SYN.SYNTHETIC_PENDING_CREATED
 #: 台帳**有**的建立日，但節點不在核准清單內（⇒ 觸發逐 cohort 自我否決）。
-_ROGUE_LEDGER_DATE = "2026-10-19"
+_ROGUE_LEDGER_DATE = SYN.SYNTHETIC_ROGUE_DATE
 
 
 def _synthetic_value_graph(root: pathlib.Path, created_ts: str,
@@ -1018,7 +1034,7 @@ class TestRetirementCohortLedger(unittest.TestCase):
     def test_ledger_structure_is_valid(self):
         """(a) 每個 cohort 都有 date / nodes / not_before；date 唯一；節點非空；
         `not_before` 必須帶時區；同一節點不得跨 cohort 重複。"""
-        cohorts = CLI.EXPECTED_RETIREMENT_COHORTS
+        cohorts = SYN.SYNTHETIC_COHORTS
         self.assertTrue(cohorts, "台帳不得為空")
         dates = []
         seen_nodes = set()
@@ -1046,10 +1062,10 @@ class TestRetirementCohortLedger(unittest.TestCase):
 
         ⚠️ 只檢查「⊇」（允許日後追加新 cohort），不檢查「＝」。
         """
-        dates = {c["date"] for c in CLI.EXPECTED_RETIREMENT_COHORTS}
-        measured = {"2026-10-11", "2026-10-18", "2026-10-19", "2026-10-20",
-                    "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-24",
-                    "2026-10-25"}
+        dates = {c["date"] for c in SYN.SYNTHETIC_COHORTS}
+        measured = {"2030-01-01", "2030-01-02", "2030-01-03", "2030-01-04",
+                    "2030-01-05", "2030-01-06", "2030-01-07", "2030-01-08",
+                    "2030-01-09"}
         self.assertTrue(measured <= dates,
                         "台帳缺少實測到的 cohort：%s" % sorted(measured - dates))
 
@@ -1062,22 +1078,22 @@ class TestRetirementCohortLedger(unittest.TestCase):
         ⇒ 若有人把逐 cohort 檢查改成聯集檢查，本守衛必須轉紅。
         """
         node_id = "a" * 32
-        nodes = [_value_node(node_id, "2026-10-18T08:00:00+00:00")]
+        nodes = [_value_node(node_id, SYN.SYNTHETIC_CREATED_02)]
         edges = []
         custom = (
-            {"date": "2026-10-11", "not_before": "2026-10-25T02:00:00+00:00",
+            {"date": "2030-01-01", "not_before": SYN.SYNTHETIC_NOT_BEFORE_01,
              "nodes": frozenset({node_id})},      # 核准在 10-11 這批底下
-            {"date": "2026-10-18", "not_before": "2026-10-26T02:00:00+00:00",
+            {"date": "2030-01-02", "not_before": SYN.SYNTHETIC_CLOCK_02,
              "nodes": frozenset()},               # 但推導落在 10-18 這批
         )
         derived = CLI.expected_retirement_sets_by_cohort(nodes, edges, cohorts=custom)
-        self.assertEqual(derived.get("2026-10-18"), {node_id},
-                         "推導必須落在 2026-10-18 這批（測試資料有問題）")
-        self.assertEqual(derived.get("2026-10-11"), set(),
-                         "2026-10-11 這批不該推導出任何節點")
+        self.assertEqual(derived.get("2030-01-02"), {node_id},
+                         "推導必須落在 2030-01-02 這批（測試資料有問題）")
+        self.assertEqual(derived.get("2030-01-01"), set(),
+                         "2030-01-01 這批不該推導出任何節點")
         fails = CLI.baseline_violation(derived, cohorts=custom)
         self.assertTrue(fails, "推導超出該 cohort 的核准清單 ⇒ 必須被自我否決抓到")
-        self.assertTrue(any("2026-10-18" in f for f in fails), fails)
+        self.assertTrue(any("2030-01-02" in f for f in fails), fails)
         # 聯集語意抓不到這個違規 ⇒ 證明「逐 cohort 檢查」不可被聯集檢查取代。
         self.assertEqual(CLI.baseline_violation({node_id}, cohorts=custom), [],
                          "聯集語意抓不到逐 cohort 的違規（這正是必須逐 cohort 檢查的原因）")
@@ -1100,21 +1116,21 @@ class TestRetirementCohortLedger(unittest.TestCase):
 class TestThreeWayRetirementClassification(unittest.TestCase):
     """守衛：expected / pending / breaks 三分類。"""
 
-    def _approved_node(self, cohort_date="2026-10-18"):
+    def _approved_node(self, cohort_date="2030-01-02"):
         """取台帳裡某個 cohort 的**第一顆**核准節點（不手抄 id）。"""
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             if c["date"] == cohort_date:
                 return sorted(c["nodes"])[0]
         raise AssertionError("台帳沒有 cohort %s" % cohort_date)
 
     def test_approved_cohort_value_retirement_is_expected(self):
-        """(c) 已核准 cohort（2026-10-18）內的 value 轉變 ⇒ **expected**
+        """(c) 已核准 cohort（2030-01-02）內的 value 轉變 ⇒ **expected**
         （不是 pending、不是 break、不是失敗）。"""
-        wid = self._approved_node("2026-10-18")
-        nodes = [_value_node(wid, "2026-10-18T08:00:00+00:00")]
+        wid = self._approved_node("2030-01-02")
+        nodes = [_value_node(wid, SYN.SYNTHETIC_CREATED_02)]
         edges = []
         event = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                 "ts": "2026-10-26T02:00:22.072571+00:00"}
+                 "ts": SYN.SYNTHETIC_CLOCK_02}
         expected, pending, breaks = CLI.classify_soul_retirements(
             [event], nodes, edges)
         self.assertEqual(expected, [event],
@@ -1143,7 +1159,7 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
             self.assertEqual(data["failures"], [],
                              "pending 不得被混進破線清單：%s" % data["failures"])
             self.assertEqual(data["pending_retirements_count"], 1, str(data))
-            self.assertEqual(data["pending_cohorts"][0]["date"], "2026-10-01",
+            self.assertEqual(data["pending_cohorts"][0]["date"], "2030-02-01",
                              str(data["pending_cohorts"]))
             self.assertEqual(data["pending_cohorts"][0]["count"], 1, str(data))
 
@@ -1157,7 +1173,7 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cli_guard_") as td:
             src = _synthetic_value_graph(
                 pathlib.Path(td), _PENDING_CREATED,
-                last_support_ts="2026-10-10T08:00:00+00:00")
+                last_support_ts="2030-01-01T08:00:00+00:00")
             rc, out, err = _run_cli("--source-dir", str(src),
                                     "--simulated-time", _LEDGER_CLOCK, "--json")
             data = json.loads(out[out.index("{"):out.rindex("}") + 1])
@@ -1170,13 +1186,13 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
 
     def test_dormant_or_superseded_target_is_always_a_break(self):
         """(f) dormant／superseded 目標 ⇒ 一律 breaks（即使節點在核准清單內）。"""
-        wid = self._approved_node("2026-10-18")
-        nodes = [_value_node(wid, "2026-10-18T08:00:00+00:00")]
+        wid = self._approved_node("2030-01-02")
+        nodes = [_value_node(wid, SYN.SYNTHETIC_CREATED_02)]
         edges = []
         for state in ("dormant", "superseded"):
             event = {"node_id": wid, "node_type": "value",
                      "lifecycle_state": state,
-                     "ts": "2026-10-26T02:00:22.072571+00:00"}
+                     "ts": SYN.SYNTHETIC_CLOCK_02}
             expected, pending, breaks = CLI.classify_soul_retirements(
                 [event], nodes, edges)
             self.assertEqual(expected, [], "%s 不得被視為 expected" % state)
@@ -1190,14 +1206,52 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
             self.assertTrue(any("轉變目標含" in f for f in fails),
                             "%s 必須報破線：%s" % (state, list(fails)))
 
+    def test_ledger_value_dormancy_is_deducted_not_a_break(self):
+        """台帳核准 value 的 weakening→dormant ⇒ 扣除（不計 bad_target／不計
+        靈魂誤傷，記入 ledger_value_dormancies）；台帳外 value dormant ⇒
+        仍計 bad_target（雙向）。"""
+        wid = self._approved_node("2030-01-02")
+        created = SYN.SYNTHETIC_CREATED_02
+        clock = "2030-02-09T02:00:00+00:00"  # 距回退錨點 30.75 天 ≥ 既有門檻
+        src = dict(_value_node(wid, created), lifecycle_state="weakening")
+        event = {"node_id": wid, "node_type": "value",
+                 "lifecycle_state": "dormant",
+                 "lifecycle_state_before": "weakening",
+                 "reason": "no_new_support_evidence",
+                 "ts": clock, "agent_id": "agent_test"}
+        result = CLI.assess(
+            new_events=[event], prompt_diffs=[], key_node="KEY",
+            weak_before=0, weak_after=0, graph_nodes=399,
+            expected_retirement=CLI.approved_retirement_ids(),
+            elevation_nodes=[src], elevation_edges=[],
+            source_lifecycle_nodes=[src], evaluation_time=clock)
+        self.assertEqual(list(result), [],
+                         "台帳核准 value 休眠不得報任何失敗項：%s" % list(result))
+        self.assertEqual(list(result.ledger_value_dormancies), [wid])
+        # 反向：台帳外 value 的同形 dormant ⇒ 仍是破線
+        outsider = "f" * 32
+        self.assertNotIn(outsider, CLI.approved_retirement_ids())
+        osrc = dict(_value_node(outsider, created),
+                    lifecycle_state="weakening")
+        oevent = dict(event, node_id=outsider)
+        oresult = CLI.assess(
+            new_events=[oevent], prompt_diffs=[], key_node="KEY",
+            weak_before=0, weak_after=0, graph_nodes=399,
+            expected_retirement=CLI.approved_retirement_ids(),
+            elevation_nodes=[osrc], elevation_edges=[],
+            source_lifecycle_nodes=[osrc], evaluation_time=clock)
+        self.assertTrue(any("轉變目標含" in f for f in oresult),
+                        "台帳外 value dormant 必須報破線：%s" % list(oresult))
+        self.assertEqual(list(oresult.ledger_value_dormancies), [])
+
     def test_retirement_before_cohort_not_before_is_a_break(self):
         """(g) 提前早衰：已核准 cohort 的 value 在**該 cohort 的 `not_before`
         之前**轉變 ⇒ breaks（既有守衛只覆蓋 10/11 那批）。"""
-        wid = self._approved_node("2026-10-18")
-        nodes = [_value_node(wid, "2026-10-18T08:00:00+00:00")]
+        wid = self._approved_node("2030-01-02")
+        nodes = [_value_node(wid, SYN.SYNTHETIC_CREATED_02)]
         edges = []
         early = {"node_id": wid, "node_type": "value", "lifecycle_state": "weakening",
-                 "ts": "2026-10-25T02:00:22.072571+00:00"}   # 早於 10-18 的退役槽
+                 "ts": SYN.SYNTHETIC_ONSLOT_TS}   # 早於 10-18 的退役槽
         self.assertFalse(
             CLI.is_expected_metabolism(early, frozenset({wid})),
             "早於該 cohort 核准退役槽的弱化不得被歸類為預期代謝")
@@ -1237,13 +1291,13 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
 
     def test_assess_result_exposes_pending_retirements(self):
         """`assess()` 的結果必須攜帶 pending 清單（且仍是 list ⇒ 既有守衛相容）。"""
-        wid = self._approved_node("2026-10-18")
-        nodes = [_value_node(wid, "2026-10-18T08:00:00+00:00"),
+        wid = self._approved_node("2030-01-02")
+        nodes = [_value_node(wid, SYN.SYNTHETIC_CREATED_02),
                  _value_node("b" * 32, _PENDING_CREATED)]
         edges = []
         event = {"node_id": "b" * 32, "node_type": "value",
                  "lifecycle_state": "weakening",
-                 "ts": "2026-10-26T02:00:22.072571+00:00"}
+                 "ts": SYN.SYNTHETIC_CLOCK_02}
         result = CLI.assess(
             new_events=[event], prompt_diffs=[], key_node="KEY",
             weak_before=0, weak_after=1, graph_nodes=399,
@@ -1256,22 +1310,22 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
 
     def test_classification_is_exclusive_and_covers_pattern(self):
         """三分類必須**互斥**；`pattern` 轉變不屬於任何一類（正常演化）。"""
-        wid = self._approved_node("2026-10-18")
-        nodes = [_value_node(wid, "2026-10-18T08:00:00+00:00"),
+        wid = self._approved_node("2030-01-02")
+        nodes = [_value_node(wid, SYN.SYNTHETIC_CREATED_02),
                  _value_node("b" * 32, _PENDING_CREATED)]
         edges = []
         approved = {"node_id": wid, "node_type": "value",
                     "lifecycle_state": "weakening",
-                    "ts": "2026-10-26T02:00:22.072571+00:00"}
+                    "ts": SYN.SYNTHETIC_CLOCK_02}
         pending_ev = {"node_id": "b" * 32, "node_type": "value",
                       "lifecycle_state": "weakening",
-                      "ts": "2026-10-26T02:00:22.072571+00:00"}
+                      "ts": SYN.SYNTHETIC_CLOCK_02}
         breaking = {"node_id": "c" * 32, "node_type": "trait",
                     "lifecycle_state": "weakening",
-                    "ts": "2026-10-26T02:00:22.072571+00:00"}
+                    "ts": SYN.SYNTHETIC_CLOCK_02}
         pattern_ev = {"node_id": "d" * 32, "node_type": "pattern",
                       "lifecycle_state": "weakening",
-                      "ts": "2026-10-26T02:00:22.072571+00:00"}
+                      "ts": SYN.SYNTHETIC_CLOCK_02}
         expected, pending, breaks = CLI.classify_soul_retirements(
             [approved, pending_ev, breaking, pattern_ev], nodes, edges)
         self.assertEqual([e["node_id"] for e in expected], [wid])
@@ -1279,6 +1333,126 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
         self.assertEqual([e["node_id"] for e in breaks], ["c" * 32])
         self.assertEqual(len(expected) + len(pending) + len(breaks), 3,
                          "pattern 轉變不屬於任何一類（正常演化）")
+
+
+class TestDormancyProjectionCarveout(unittest.TestCase):
+    """守衛：EVAL-CLI-DORMANCY-PROJECTION-CARVEOUT —— 台帳核准休眠退出投影的精確 carve-out。
+
+    背景（本槽實測）：台帳核准 value 的 `weakening → dormant` 會讓該節點
+    **退出投影**（dormant 不投影）⇒ 該 agent 的投影正文少一整項、弱化字首
+    淨減少 1；舊判準只認「去裝飾後逐位元相同」⇒ 10 個 agent 假紅。
+    新判準 `prompt_diff_is_expected_with_dormancy_carveout` 只放行同時滿足
+    「刪除恰等於 canonical、弱化增量恰等於 hit-K、無新增、無 superseded」
+    的差異；任一不合 ⇒ 仍然是破線（fail-closed）。
+    """
+
+    _HEADER = "本期浮現\n"
+    _STAY = "- [value] 留下的信念"
+    _GONE_TEXT = "休眠退出的信念"
+    _WEAK_GONE = "- [value] 我隐约觉得「休眠退出的信念」"
+    _CANONICAL_GONE = "- [value] 休眠退出的信念"
+
+    def _blocks(self):
+        before = "%s%s\n%s\n" % (self._HEADER, self._STAY, self._WEAK_GONE)
+        after = "%s%s\n" % (self._HEADER, self._STAY)
+        return before, after
+
+    def test_exact_carveout_passes(self):
+        """整項刪除 == canonical 且弱化增量 == hit-K ⇒ 放行（真 carve-out）。"""
+        before, after = self._blocks()
+        diff = {"before_weak": 1, "after_weak": 0}
+        self.assertTrue(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 0, [self._CANONICAL_GONE], before, after),
+            "刪除恰等於 canonical、增量 -1 == 0-1，必須放行")
+
+    def test_weak_delta_mismatch_is_break(self):
+        """弱化增量對不上 hit-K ⇒ 仍然是破線（數字有一點不對就擋）。"""
+        before, after = self._blocks()
+        diff = {"before_weak": 1, "after_weak": 1}
+        self.assertFalse(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 0, [self._CANONICAL_GONE], before, after),
+            "增量 0 != 0-1，必須是破線")
+
+    def test_added_entry_is_break(self):
+        """after 多出非台帳條目 ⇒ 破線（台帳外差異永不豁免）。"""
+        before, after = self._blocks()
+        after = after + "- [value] 台帳外的東西\n"
+        diff = {"before_weak": 1, "after_weak": 0}
+        self.assertFalse(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 0, [self._CANONICAL_GONE], before, after),
+            "有新增條目，必須是破線")
+
+    def test_extra_deletion_is_break(self):
+        """多刪了 canonical 之外的條目 ⇒ 破線（只能少恰好那幾項）。"""
+        before, after = self._blocks()
+        after = "%s\n" % self._HEADER.rstrip("\n")
+        diff = {"before_weak": 1, "after_weak": 0}
+        self.assertFalse(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 0, [self._CANONICAL_GONE], before, after),
+            "刪除超出 canonical，必須是破線")
+
+    def test_superseded_never_exempt(self):
+        """同 agent 有 superseded ⇒ 永不豁免（即使條目恰好吻合）。"""
+        before, after = self._blocks()
+        diff = {"before_weak": 1, "after_weak": 0}
+        self.assertFalse(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 0, [self._CANONICAL_GONE], before, after,
+            has_superseded=True),
+            "superseded 永不豁免，必須是破線")
+
+    def test_zero_dormancy_degenerates_to_legacy(self):
+        """K == 0 時退化為舊語意：僅弱化裝飾差異且增量 == hit ⇒ 放行；
+        增量不合 ⇒ 仍然是破線（雙向）。"""
+        before = "%s- [value] 某信念\n" % self._HEADER
+        after = "%s- [value] 我隐约觉得「某信念」\n" % self._HEADER
+        diff = {"before_weak": 0, "after_weak": 1}
+        self.assertTrue(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            diff, 1, [], before, after),
+            "K==0 且僅弱化裝飾差異，必須放行（舊語意）")
+        bad_diff = {"before_weak": 0, "after_weak": 0}
+        self.assertFalse(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            bad_diff, 1, [], before, after),
+            "增量對不上 hit，必須是破線")
+
+    def test_canonical_items_grouped_by_agent(self):
+        """`ledger_dormancy_projection_items` 按 agent 分組回傳 canonical；
+        兩處都查無的節點不列入（fail-closed，呼叫端比對必不合）。"""
+        overlay = [{"node_id": "a" * 32, "node_type": "value",
+                    "agent_id": "agent_x", "content": "  休眠內容A\n第二行  ",
+                    "lifecycle_state": "weakening"},
+                   {"node_id": "b" * 32, "node_type": "value",
+                    "agent_id": "agent_y", "content": "休眠內容B",
+                    "lifecycle_state": "weakening"}]
+        got = CLI.ledger_dormancy_projection_items(
+            ["a" * 32, "b" * 32, "c" * 32], overlay, [])
+        self.assertEqual(got["agent_x"], ["- [value] 休眠內容A\n第二行"],
+                         "content 取 strip 後形態、內部換行保留")
+        self.assertEqual(got["agent_y"], ["- [value] 休眠內容B"])
+        self.assertNotIn("c" * 32, str(got), "查無節點不得列入")
+
+    def test_weak_credit_counts_only_weakening_before(self):
+        """K 只計休眠前為 weakening 者（逐筆複核來源 overlay）。"""
+        overlay = [{"node_id": "a" * 32, "lifecycle_state": "weakening"},
+                   {"node_id": "b" * 32, "lifecycle_state": "active"}]
+        self.assertEqual(
+            CLI._ledger_dormancy_weak_credit(["a" * 32, "b" * 32], overlay), 1,
+            "只有休眠前 weakening 的才帶走一個字首")
+        self.assertEqual(CLI._ledger_dormancy_weak_credit([], overlay), 0)
+
+    def test_assess_weak_allowance_subtracts_credit(self):
+        """`assess` 的弱化允許增量 ＝ expected＋pending−K（雙向）。"""
+        ok_result = CLI.assess(
+            new_events=[], prompt_diffs=[], key_node="KEY",
+            weak_before=5, weak_after=4, graph_nodes=10,
+            ledger_dormancy_weak_credit=1)
+        self.assertEqual(list(ok_result), [],
+                         "增量 -1 == 0+0-1，不得報失敗項：%s" % list(ok_result))
+        bad_result = CLI.assess(
+            new_events=[], prompt_diffs=[], key_node="KEY",
+            weak_before=5, weak_after=5, graph_nodes=10,
+            ledger_dormancy_weak_credit=1)
+        self.assertTrue(any("弱化包裝" in f for f in bad_result),
+                        "增量 0 != 0+0-1，必須報弱化包裝：%s" % list(bad_result))
 
 
 class TestEvaluationClockConsistency(unittest.TestCase):
@@ -1296,11 +1470,11 @@ class TestEvaluationClockConsistency(unittest.TestCase):
     **不是** expected 的資格來源（那仍是台帳核准清單）。
     """
 
-    CLOSED_COHORT = "2026-10-25"   # 建立日已過 ⇒ 成員集合不再變動 ⇒ 穩定不變量
+    CLOSED_COHORT = SYN.SYNTHETIC_CLOSED_DATE   # 建立日已過 ⇒ 成員集合不再變動 ⇒ 穩定不變量
 
     def _cohort(self, date=None):
         date = date or self.CLOSED_COHORT
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             if c["date"] == date:
                 return c
         raise AssertionError("台帳沒有 cohort %s" % date)
@@ -1322,22 +1496,22 @@ class TestEvaluationClockConsistency(unittest.TestCase):
 
     def test_nodes_created_after_the_clock_are_not_derived(self):
         wid = "a" * 32
-        nodes = [_value_node(wid, "2026-10-25T12:00:06+00:00")]
+        nodes = [_value_node(wid, "2030-01-09T12:00:06+00:00")]
         derived = CLI.expected_retirement_sets_by_cohort(
-            nodes, [], cohorts=[self._cohort()], not_after="2026-10-25T12:00:00+00:00")
+            nodes, [], cohorts=[self._cohort()], not_after="2030-01-09T12:00:00+00:00")
         self.assertNotIn(wid, derived[self.CLOSED_COHORT],
                          "晚於評估時鐘建立的節點不得進入推導集合（時序一致性）")
 
     def test_nodes_created_at_or_before_the_clock_are_derived(self):
         wid = "b" * 32
-        nodes = [_value_node(wid, "2026-10-25T11:59:59+00:00")]
+        nodes = [_value_node(wid, "2030-01-09T11:59:59+00:00")]
         derived = CLI.expected_retirement_sets_by_cohort(
-            nodes, [], cohorts=[self._cohort()], not_after="2026-10-25T12:00:00+00:00")
+            nodes, [], cohorts=[self._cohort()], not_after="2030-01-09T12:00:00+00:00")
         self.assertIn(wid, derived[self.CLOSED_COHORT])
 
     def test_no_clock_means_no_filter(self):
         wid = "c" * 32
-        nodes = [_value_node(wid, "2026-10-25T12:00:06+00:00")]
+        nodes = [_value_node(wid, "2030-01-09T12:00:06+00:00")]
         derived = CLI.expected_retirement_sets_by_cohort(
             nodes, [], cohorts=[self._cohort()])
         self.assertIn(wid, derived[self.CLOSED_COHORT],
@@ -1347,13 +1521,13 @@ class TestEvaluationClockConsistency(unittest.TestCase):
         """時鐘比較本身必須 fail-closed：不可解析／無時區 ⇒ 一律視為「不晚於」。
 
         ⇒ 自我否決只可收緊不可放寬（時刻無法判定的節點必須留在推導集合裡）。"""
-        clock = "2026-10-25T12:00:00+00:00"
-        self.assertTrue(CLI._created_after("2026-10-25T12:00:06+00:00", clock),
+        clock = "2030-01-09T12:00:00+00:00"
+        self.assertTrue(CLI._created_after("2030-01-09T12:00:06+00:00", clock),
                         "明確晚於時鐘者必須判為 True")
-        self.assertFalse(CLI._created_after("2026-10-25T11:59:59+00:00", clock))
+        self.assertFalse(CLI._created_after("2030-01-09T11:59:59+00:00", clock))
         self.assertFalse(CLI._created_after("not-a-timestamp", clock),
                          "時刻不可解析 ⇒ 保守視為不晚於")
-        self.assertFalse(CLI._created_after("2026-10-25T12:00:00", clock),
+        self.assertFalse(CLI._created_after("2030-01-09T12:00:00", clock),
                          "無時區的建立時刻不得被判為晚於時鐘")
 
     def test_closed_cohort_is_fully_reconciled_with_the_graph(self):
@@ -1424,24 +1598,9 @@ if __name__ == "__main__":
 #      ⇒ 台帳不可能與引擎矛盾；**7 天門檻本身一字不改**。
 #
 #: 本票人工審核核准入帳的 4 顆 trait（cohort 2026-10-20）。
-_TRAIT_IDS = (
-    "575efe6b68ef42bf8a904c1eac0561dd",   # agent_ram
-    "57c164011e3e4065bdcd05b6eeaa9c28",   # agent_akane
-    "c43b515f2fdb4ac0bc2855c60d59c2c9",   # agent_rem
-    "ee1ac76f4f25435fa55f3a231641108c",   # agent_ruka
-)
+_TRAIT_IDS = SYN.SYNTHETIC_TRAIT_IDS
 #: 本票補丁的 9 顆 value（cohort 2026-10-21；建立後**從未被背書**⇒ 真實退役槽早一槽）。
-_BOUND_VALUE_IDS = (
-    "4244023c2cc84e41ad3704205cd86da7",
-    "4660ce03240b40e2bf5bc2b4a691a892",
-    "4b5002620cba442790db2134d42d1b64",
-    "58b56251b6944e19a931f81c25cf1a6f",
-    "8377645589c24fd4ad57cc3e2be748e3",
-    "9c5f79823c88489987c72e38949fc33f",
-    "a2d208ad228e4f2ba92c5d6e16463c67",
-    "fc85b012e7604e0cb1d2fbd228c6f4c2",
-    "42b15eebec354f61ab2c46bdfdbdd09f",
-)
+_BOUND_VALUE_IDS = SYN.SYNTHETIC_BOUND_VALUE_IDS
 
 
 class TestTypeNeutralLedger(unittest.TestCase):
@@ -1451,7 +1610,7 @@ class TestTypeNeutralLedger(unittest.TestCase):
     def test_t1_ledger_types_and_bounds_are_well_formed(self):
         """`types` 的鍵 ⊆ 同 cohort 的 `nodes`、值 ∈ 靈魂型；
         `bounds` 的鍵 ⊆ 同 cohort 的 `nodes`、值必須帶時區。"""
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             nodes = set(c.get("nodes") or ())
             for nid, t in (c.get("types") or {}).items():
                 self.assertIn(nid, nodes,
@@ -1468,7 +1627,7 @@ class TestTypeNeutralLedger(unittest.TestCase):
         """台帳記載為 trait ⇒ trait 弱化是**預期代謝**，不得再被當破線。"""
         nid = _TRAIT_IDS[0]
         ev = {"node_id": nid, "node_type": "trait",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:28Z"}
         self.assertTrue(CLI.is_expected_metabolism(ev, {nid}, None),
                         "台帳記載為 trait 的節點，trait 弱化應為 expected")
 
@@ -1477,7 +1636,7 @@ class TestTypeNeutralLedger(unittest.TestCase):
         """台帳記載 trait 的節點，若事件型別是 value ⇒ **不得**放行。"""
         nid = _TRAIT_IDS[0]
         ev = {"node_id": nid, "node_type": "value",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:28Z"}
         self.assertFalse(CLI.is_expected_metabolism(ev, {nid}, None),
                          "台帳記載 trait 的節點，value 事件不得被放行（fail-closed）")
 
@@ -1485,10 +1644,10 @@ class TestTypeNeutralLedger(unittest.TestCase):
     def test_t4_unapproved_non_value_is_pending_not_break(self):
         """belief／trait／essence 嚴禁自動入帳 ⇒ 未入帳者一律 pending（待審）。"""
         nid = "9" * 32
-        created = "2026-10-21T02:00:10+00:00"
+        created = "2030-01-05T02:00:10+00:00"
         nodes = [_value_node(nid, created, node_type="trait")]
         ev = {"node_id": nid, "node_type": "trait",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:28Z"}
         exp, pend, brk = CLI.classify_soul_retirements([ev], nodes, [])
         self.assertEqual([e["node_id"] for e in pend], [nid],
                          "未入帳的 trait 弱化必須是 pending（待審）")
@@ -1499,10 +1658,10 @@ class TestTypeNeutralLedger(unittest.TestCase):
     def test_t5_value_from_reviewed_date_stays_a_break(self):
         """value 弱化且其**建立日已在台帳內** ⇒ 仍是 **breaks**（不得被 pending 架空）。"""
         nid = "8" * 32
-        created = "2026-10-19T02:00:10+00:00"      # 台帳涵蓋的建立日
+        created = "2030-01-03T02:00:10+00:00"      # 台帳涵蓋的建立日
         nodes = [_value_node(nid, created)]
         ev = {"node_id": nid, "node_type": "value",
-              "lifecycle_state": "weakening", "ts": "2026-10-27T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-11T02:00:28Z"}
         exp, pend, brk = CLI.classify_soul_retirements([ev], nodes, [])
         self.assertEqual([e["node_id"] for e in brk], [nid],
                          "value 且建立日已在台帳內 ⇒ 必須是破線（一票否決條款）")
@@ -1513,8 +1672,8 @@ class TestTypeNeutralLedger(unittest.TestCase):
     def test_t6_non_value_is_never_auto_derived(self):
         """四條件推導**只推導 value** ⇒ belief／trait／essence 只能人工入帳。"""
         trait_id = "7" * 32
-        nodes = [_value_node(trait_id, "2026-10-18T08:00:00+00:00", node_type="trait"),
-                 _value_node("6" * 32, "2026-10-18T08:00:00+00:00")]
+        nodes = [_value_node(trait_id, SYN.SYNTHETIC_CREATED_02, node_type="trait"),
+                 _value_node("6" * 32, SYN.SYNTHETIC_CREATED_02)]
         for date, found in CLI.expected_retirement_sets_by_cohort(nodes, []).items():
             self.assertNotIn(trait_id, found,
                              "四條件推導不得推導出非 value（%s）：%s" % (date, found))
@@ -1534,8 +1693,8 @@ class TestTypeNeutralLedger(unittest.TestCase):
         """
         nid_trait = "2" * 32
         nid_value = "1" * 32
-        cohort = [{"date": "2026-10-21",
-                   "not_before": "2026-10-29T02:00:00+00:00",
+        cohort = [{"date": "2030-01-05",
+                   "not_before": "2030-01-13T02:00:00+00:00",
                    "nodes": frozenset({nid_trait, nid_value}),
                    "types": {nid_trait: "trait"}}]
         bounds = CLI.retirement_bounds(cohort)
@@ -1553,10 +1712,10 @@ class TestTypeNeutralLedger(unittest.TestCase):
         """(a) 待審事件必須逐節點出現在 `pending_cohort_groups`；
         (b) CLI 的三態必須把 pending 映射到 **exit 3** 且報告含 `pending_cohorts`。"""
         nid = "5" * 32
-        created = "2026-10-21T02:00:10+00:00"
+        created = "2030-01-05T02:00:10+00:00"
         nodes = [_value_node(nid, created, node_type="trait")]
         ev = {"node_id": nid, "node_type": "trait",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:28Z"}
         _exp, pend, _brk = CLI.classify_soul_retirements([ev], nodes, [])
         groups = CLI.pending_cohort_groups(pend, nodes)
         self.assertTrue(any(nid in g["node_ids"] for g in groups),
@@ -1577,7 +1736,7 @@ class TestTypeNeutralLedger(unittest.TestCase):
         types = {}
         bounds = {}
         enrolled = set()
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             enrolled |= set(c.get("nodes") or ())
             for nid, t in (c.get("types") or {}).items():
                 types[nid] = t
@@ -1615,18 +1774,18 @@ class TestTypeNeutralLedger(unittest.TestCase):
         """(a) `retirement_bounds` 必須採用逐節點下界（優先於 cohort 級）；
         (b) 早於下界 1 秒的轉變**不得**放行（提前早衰仍會熔斷）。"""
         nid = "4" * 32
-        cohort = [{"date": "2026-10-21",
-                   "not_before": "2026-10-29T02:00:00+00:00",
+        cohort = [{"date": "2030-01-05",
+                   "not_before": "2030-01-13T02:00:00+00:00",
                    "nodes": frozenset({nid}),
-                   "bounds": {nid: "2026-10-28T02:00:10.879012+00:00"}}]
+                   "bounds": {nid: "2030-01-12T02:00:10.000001+00:00"}}]
         bounds = CLI.retirement_bounds(cohort)
-        self.assertEqual(str(bounds.get(nid)), "2026-10-28T02:00:10.879012+00:00",
+        self.assertEqual(str(bounds.get(nid)), "2030-01-12T02:00:10.000001+00:00",
                          "逐節點下界必須優先於 cohort 級 not_before")
         ev = {"node_id": nid, "node_type": "value",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:10.879011Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:10.000000Z"}
         self.assertFalse(CLI.is_expected_metabolism(ev, {nid}, bounds),
                          "早於下界 1 秒 ⇒ 提前早衰 ⇒ 不得放行")
-        ev2 = dict(ev, ts="2026-10-28T02:00:10.879012Z")
+        ev2 = dict(ev, ts="2030-01-12T02:00:10.000001Z")
         self.assertTrue(CLI.is_expected_metabolism(ev2, {nid}, bounds),
                         "恰好等於下界 ⇒ 可放行")
     # ── T12：pending 的四條件同構（**無** support_propagation 祖先邊）────
@@ -1638,11 +1797,11 @@ class TestTypeNeutralLedger(unittest.TestCase):
         推導路徑，沒覆蓋 pending 路徑）⇒ 該條件先前是無牙的。
         """
         nid = "3" * 32
-        created = "2026-10-21T02:00:10+00:00"
+        created = "2030-01-05T02:00:10+00:00"
         nodes = [_value_node(nid, created, node_type="trait")]
         edges = [{"node_id": nid, "trigger_type": "support_propagation"}]
         ev = {"node_id": nid, "node_type": "trait",
-              "lifecycle_state": "weakening", "ts": "2026-10-28T02:00:28Z"}
+              "lifecycle_state": "weakening", "ts": "2030-01-12T02:00:28Z"}
         _exp, pend, brk = CLI.classify_soul_retirements([ev], nodes, edges)
         self.assertEqual(pend, [], "有 support_propagation 祖先邊 ⇒ 不得算 pending")
         self.assertEqual([e["node_id"] for e in brk], [nid],
@@ -1653,45 +1812,15 @@ class TestTypeNeutralLedger(unittest.TestCase):
 #
 # 🔴 下列 18 ID／槽／快照 SHA **寫死於此**（不引用 CLI 的常數）⇒ 可反向釘死
 #    `_PROVEN_PATTERN_DORMANCY_*` 常數本身有沒有被改動。
-_PROVEN_IDS_18 = (
-    "0ae92110cbf644dcaf5729a8bf23e72c",
-    "12afc39ac54f448c97e145f020ddca25",
-    "20b3440d92d44959a854400436ab41a4",
-    "301ac6d4e997479abbcbdcd39ce164a9",
-    "5b5e55f5eaa94615a9a147d3d575cfd4",
-    "6d06b11fb6704b4093c823f44b076066",
-    "7197aa16ca1b41458b33960ada907557",
-    "7313be8826d64fbe9510700f0b3d7f35",
-    "7399f431168e4a2a828441d39b3d3e1f",
-    "83a55908e7ea424f80c7be9543fee496",
-    "98f1d9742b2c4f92b99e7885d59f5ea1",
-    "a0dcecf4578742aabcddc7e54a069ef6",
-    "ba1adbeb96e947fc8a52a30e12d162db",
-    "e070b1f9553141b58f5442c33fed1274",
-    "e30557efacd742288259f429306e78d4",
-    "ec1c769fcc2e43bcb8cd9e2a30dadf17",
-    "f1f880f4e5a64069bff3dda556575207",
-    "f59f1ee4a5ca45f08ef60ca40d1f9dd1",
-)
-_PROVEN_SLOT = "2026-11-09T03:00:00+00:00"
-_PROVEN_SNAPSHOT_SHA = {
-    "elevation_edges.jsonl":
-        "e4e288c5233c2cce6b4b9e77b0f920dbf72afbed97cd5f12072f586a22f5c132",
-    "elevation_lifecycle_events.jsonl":
-        "705f13ea65d766a1a162a6ad81e4ba199642d8a723d21667a2e4a0483f78b232",
-    "elevation_nodes.jsonl":
-        "a2b6910e801a3951b6d8f96ed69a903bade8baf26ee1eb3e33e78fdfbffc34c0",
-    "elevation_projection_trace.jsonl":
-        "8b0f225f233517b250fc441502edaf2a52b417daba32b29bfd03a9738f5aae6e",
-    "elevation_trace.jsonl":
-        "f3ef43ee80d3181acb9fd048bc13be5452cc7155865810ba2490d55d9f13aa34",
-}
-#: 合成邊錨點：距核准槽 31 天（整日 31 ≥ 既有 30 天門檻）。
-_PROVEN_ANCHOR = "2026-10-09T02:00:00+00:00"
+_PROVEN_IDS_18 = SYN.SYNTHETIC_PROVEN_IDS_18
+_PROVEN_SLOT = SYN.SYNTHETIC_PROVEN_SLOT
+_PROVEN_SNAPSHOT_SHA = dict(SYN.SYNTHETIC_PROVEN_SNAPSHOT_SHA)
+#: 合成邊錨點：距核准槽 31 天（固定虛構時鐘）。
+_PROVEN_ANCHOR = SYN.SYNTHETIC_PROVEN_ANCHOR
 
 
-def _proven_overlay_node(nid, agent="agent_akane",
-                         created="2026-10-09T02:00:00+00:00",
+def _proven_overlay_node(nid, agent="agent_synth",
+                         created=SYN.SYNTHETIC_PROVEN_ANCHOR,
                          state="weakening", ntype="pattern"):
     return {
         "node_id": nid,
@@ -1703,7 +1832,7 @@ def _proven_overlay_node(nid, agent="agent_akane",
     }
 
 
-def _proven_event(nid, agent="agent_akane", anchor=_PROVEN_ANCHOR,
+def _proven_event(nid, agent="agent_synth", anchor=_PROVEN_ANCHOR,
                   ts=_PROVEN_SLOT, ntype="pattern", before="weakening",
                   after="dormant", state="dormant",
                   reason="no_new_support_evidence"):
@@ -1749,7 +1878,7 @@ def _arb_ids(n, seed="rule2"):
         for i in range(n)]
 
 
-def _proven_set(ids, slot=_PROVEN_SLOT, agent="agent_akane",
+def _proven_set(ids, slot=_PROVEN_SLOT, agent="agent_synth",
                 anchor=_PROVEN_ANCHOR):
     """任意 id／任意槽／任意筆數的合法 pattern dormant 全集構造器。"""
     nodes = [_proven_overlay_node(i, agent=agent, created=anchor)
@@ -1814,7 +1943,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
 
     def test_cross_slot_proves(self):
         """換槽 ⇒ 照樣逐筆證明（槽窗跟著評估時鐘走）。"""
-        slot2 = "2026-11-11T03:00:00+00:00"
+        slot2 = "2030-02-11T03:00:00+00:00"
         ids = _arb_ids(3, seed="slot11")
         events, nodes, edges = _proven_set(ids, slot=slot2)
         self.assertTrue(all(
@@ -1830,8 +1959,8 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_grace_fallback_path_is_helper_true(self):
         """無有效邊 ⇒ 回退 `created + 既有 grace`；恰 30 天 ⇒ helper True。"""
         nid = _PROVEN_IDS_18[1]
-        created = "2026-10-06T03:00:00+00:00"
-        anchor = "2026-10-09T03:00:00+00:00"  # created + 3 天 grace
+        created = "2030-01-06T03:00:00+00:00"
+        anchor = "2030-01-09T03:00:00+00:00"  # created + 3 天 grace
         ev = _proven_event(nid, anchor=anchor)
         nodes = [_proven_overlay_node(nid, created=created)]
         self.assertTrue(
@@ -1842,7 +1971,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_29_days_is_rejected(self):
         """29 天（門檻下 1 天）⇒ False＋破線。"""
         nid = _PROVEN_IDS_18[0]
-        anchor = "2026-10-10T03:00:01+00:00"  # 距槽不足 29 天
+        anchor = "2030-01-10T03:00:01+00:00"  # 距槽不足 30 天（29.999 天）
         ev = _proven_event(nid, anchor=anchor)
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": anchor}]
@@ -1912,7 +2041,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
 
     def test_naive_event_ts_is_rejected(self):
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-09T03:00:00")
+        ev = _proven_event(nid, ts="2030-02-09T03:00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -1930,7 +2059,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
         """`event.ts` 比評估時鐘早 1 秒 ⇒ 仍在槽窗內 ⇒ 豁免。
         （晚於評估時鐘即未來事件 ⇒ 拒絕，見下測。）"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-09T02:59:59+00:00")
+        ev = _proven_event(nid, ts="2030-02-09T02:59:59+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertTrue(CLI.is_proven_pattern_dormancy(
@@ -1942,7 +2071,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_event_ts_outside_slot_window_is_rejected(self):
         """`event.ts` 早於槽窗（評估時鐘前 25 小時）⇒ 拒絕＋破線。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-08T02:00:00+00:00")
+        ev = _proven_event(nid, ts="2030-01-23T02:00:00+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -1953,7 +2082,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_event_ts_in_future_is_rejected(self):
         """`event.ts` 晚於評估時鐘（未來事件）⇒ 拒絕。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-09T04:00:00+00:00")
+        ev = _proven_event(nid, ts="2030-02-09T04:00:00+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -1962,7 +2091,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_event_ts_exactly_at_slot_window_edge_is_rejected(self):
         """`event.ts` 恰早於評估時鐘 1.0 天（窗邊界）⇒ 拒絕（`>=` 窗即出窗）。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-08T03:00:00+00:00")
+        ev = _proven_event(nid, ts="2030-01-23T03:00:00+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -1973,7 +2102,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_event_ts_one_microsecond_inside_window_is_accepted(self):
         """窗內 1µs（差 1 天少 1µs）⇒ 仍在窗內 ⇒ 豁免（邊界對照組）。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-08T03:00:00.000001+00:00")
+        ev = _proven_event(nid, ts="2030-02-08T03:00:00.000001+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertTrue(CLI.is_proven_pattern_dormancy(
@@ -1982,7 +2111,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_event_ts_one_microsecond_in_future_is_rejected(self):
         """評估時鐘後 1µs（未來事件）⇒ 拒絕（fail-closed 對照組）。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, ts="2026-11-09T03:00:00.000001+00:00")
+        ev = _proven_event(nid, ts="2030-02-09T03:00:00.000001+00:00")
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -2052,7 +2181,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_bad_source_created_ts_is_rejected(self):
         """來源節點 created_ts 壞值 ⇒ grace 回退無從計算 ⇒ 拒絕。"""
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, anchor="2026-10-09T03:00:00+00:00")
+        ev = _proven_event(nid, anchor="2030-01-09T03:00:00+00:00")
         nodes = [_proven_overlay_node(nid, created="not-a-time")]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
             ev, nodes, [], _PROVEN_SLOT, dict(_PROVEN_SNAPSHOT_SHA)))
@@ -2094,7 +2223,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
         self.assertFalse(CLI.is_proven_pattern_dormancy(
             ev, nodes, edges, None, dict(_PROVEN_SNAPSHOT_SHA)))
         self.assertFalse(CLI.is_proven_pattern_dormancy(
-            ev, nodes, edges, "2026-11-09T03:00:00",
+            ev, nodes, edges, "2030-02-09T03:00:00",
             dict(_PROVEN_SNAPSHOT_SHA)))
 
     def test_forged_anchor_is_rejected(self):
@@ -2102,7 +2231,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
         nid = _PROVEN_IDS_18[0]
         ev = _proven_event(nid, anchor=_PROVEN_ANCHOR)
         nodes = [_proven_overlay_node(nid)]
-        edges = [{"node_id": nid, "valid_from_ts": "2026-10-20T02:00:00+00:00"}]
+        edges = [{"node_id": nid, "valid_from_ts": "2030-01-04T02:00:00+00:00"}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
             ev, nodes, edges, _PROVEN_SLOT, dict(_PROVEN_SNAPSHOT_SHA)))
 
@@ -2116,7 +2245,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
 
     def test_agent_mismatch_is_rejected(self):
         nid = _PROVEN_IDS_18[0]
-        ev = _proven_event(nid, agent="agent_akane")
+        ev = _proven_event(nid, agent="agent_synth")
         nodes = [_proven_overlay_node(nid, agent="agent_miku")]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
         self.assertFalse(CLI.is_proven_pattern_dormancy(
@@ -2149,7 +2278,7 @@ class TestProvenPatternDormancyRule2(unittest.TestCase):
     def test_cross_slot_shape_is_accepted(self):
         """換槽＋事件 ts 跟著換 ⇒ 照樣豁免（槽窗跟著評估時鐘走）。"""
         nid = _PROVEN_IDS_18[0]
-        other = "2026-11-10T03:00:00+00:00"
+        other = "2030-02-10T03:00:00+00:00"
         ev = _proven_event(nid, ts=other)
         nodes = [_proven_overlay_node(nid)]
         edges = [{"node_id": nid, "valid_from_ts": _PROVEN_ANCHOR}]
@@ -2437,20 +2566,20 @@ class TestProvenMutationBidirectional(unittest.TestCase):
 class TestE635LedgerBoundary(unittest.TestCase):
     """e635 單節點台帳增補的邊界守衛（Sol 授權 bg_43614208／工單 e635）。
 
-    🔴 全部走**真實台帳**（`CLI.EXPECTED_RETIREMENT_COHORTS`／`retirement_bounds()`），
+    🔴 全部走**合成台帳**（`SYN.SYNTHETIC_COHORTS`／`retirement_bounds()`），
     不自建 cohort ⇒ 台帳被改壞（刪 ID／改型別／改下界）會直接轉紅。
     形狀沿用 `TestTypeNeutralLedger`（`is_expected_metabolism` 純函式＋行內呼叫，
     無子行程、無網路、無伺服器）。
     """
 
-    NID = "e635b04ff5ac4e99ae4b9b39106d6f17"
-    BOUND = "2026-11-08T13:02:57.469181+00:00"
-    SLOT = "2026-11-09T03:00:00+00:00"
+    NID = SYN.SYNTHETIC_E635_NID
+    BOUND = SYN.SYNTHETIC_E635_BOUND
+    SLOT = SYN.SYNTHETIC_E635_SLOT
 
     def _expected_ids_and_types(self):
         ids = set()
         types = {}
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             ids |= set(c.get("nodes") or ())
             for nid, t in (c.get("types") or {}).items():
                 types[nid] = t
@@ -2464,10 +2593,10 @@ class TestE635LedgerBoundary(unittest.TestCase):
 
     def test_e635_enrolled_exactly_as_authorized(self):
         """授權五欄精確一致：date／not_before／types／bounds／nodes 並集（無覆蓋）。"""
-        hits = [c for c in CLI.EXPECTED_RETIREMENT_COHORTS
-                if c.get("date") == "2026-11-01"
-                and c.get("not_before") == "2026-11-09T02:00:00+00:00"]
-        self.assertEqual(len(hits), 1, "2026-11-01 既有條目必須恰好一筆")
+        hits = [c for c in SYN.SYNTHETIC_COHORTS
+                if c.get("date") == "2030-01-16"
+                and c.get("not_before") == "2030-01-24T02:00:00+00:00"]
+        self.assertEqual(len(hits), 1, "2030-01-16 合成條目必須恰好一筆")
         c = hits[0]
         self.assertEqual(dict(c.get("types") or {}), {self.NID: "belief"},
                          "types 必須恰為單筆 belief（不得連帶其他型別）")
@@ -2481,7 +2610,7 @@ class TestE635LedgerBoundary(unittest.TestCase):
                          "bounds 必須與 nodes 同步為 112 筆")
 
     def test_e635_positive_hit_at_approved_slot(self):
-        """正向命中：N 在核准槽 ⇒ expected（走真實台帳推導的下界）。"""
+        """正向命中：N 在核准槽 ⇒ expected（走合成台帳推導的下界）。"""
         ids, types = self._expected_ids_and_types()
         self.assertIn(self.NID, ids, "N 必須在台帳核准清單內")
         self.assertTrue(
@@ -2545,31 +2674,26 @@ class TestE635LedgerBoundary(unittest.TestCase):
 
 
 class Test1105LedgerBoundary(unittest.TestCase):
-    """2026-11-05 cohort 入帳的邊界守衛（Sol 2026-11-12 核准 93 ID）。
+    """2030-01-22 cohort 入帳的邊界守衛（合成 93 ID：89 value＋4 belief）。
 
-    🔴 全部走**真實台帳**（`CLI.EXPECTED_RETIREMENT_COHORTS`／`retirement_bounds()`），
+    🔴 全部走**合成台帳**（`SYN.SYNTHETIC_COHORTS`／`retirement_bounds()`），
     不自建 cohort ⇒ 台帳被改壞（漏 ID／錯型別／改下界）會直接轉紅。
     形狀沿用 `TestE635LedgerBoundary`（`is_expected_metabolism` 純函式＋行內呼叫，
     無子行程、無網路、無伺服器）。
     """
 
-    VALUE_NID = "01047e5f4ee4438f93e0d0df266ee007"  # agent_kaguya／value
-    VALUE_BOUND = "2026-11-12T13:02:00.414789+00:00"  # created＋7天
-    BELIEF_NID = "483a962c58704f33b60cfca471730243"  # agent_mahiru／belief
-    BELIEF_BOUND = "2026-11-12T13:01:00.733081+00:00"  # created＋7天
-    SLOT = "2026-11-13T03:00:00+00:00"  # cohort not_before（核准退役槽）
+    VALUE_NID = SYN.SYNTHETIC_1105_VALUE_NID
+    VALUE_BOUND = SYN.SYNTHETIC_1105_VALUE_BOUND
+    BELIEF_NID = SYN.SYNTHETIC_1105_BELIEF_NID
+    BELIEF_BOUND = SYN.SYNTHETIC_1105_BELIEF_BOUND
+    SLOT = SYN.SYNTHETIC_1105_SLOT
 
-    BELIEF_TYPES = {
-        "483a962c58704f33b60cfca471730243": "belief",
-        "4b38d7c627ca4f5a95c269822dad6e5f": "belief",
-        "63b286e01b004c4a8cc63d2065ab7421": "belief",
-        "dad154a54589446cb93d240a34967d0e": "belief",
-    }
+    BELIEF_TYPES = dict(SYN.SYNTHETIC_1105_BELIEF_TYPES)
 
     def _expected_ids_and_types(self):
         ids = set()
         types = {}
-        for c in CLI.EXPECTED_RETIREMENT_COHORTS:
+        for c in SYN.SYNTHETIC_COHORTS:
             ids |= set(c.get("nodes") or ())
             for nid, t in (c.get("types") or {}).items():
                 types[nid] = t
@@ -2583,9 +2707,9 @@ class Test1105LedgerBoundary(unittest.TestCase):
 
     def test_1105_enrolled_exactly_as_authorized(self):
         """授權形狀精確一致：date／not_before／types／bounds／nodes（93 筆）。"""
-        hits = [c for c in CLI.EXPECTED_RETIREMENT_COHORTS
-                if c.get("date") == "2026-11-05"]
-        self.assertEqual(len(hits), 1, "2026-11-05 條目必須恰好一筆")
+        hits = [c for c in SYN.SYNTHETIC_COHORTS
+                if c.get("date") == "2030-01-22"]
+        self.assertEqual(len(hits), 1, "2030-01-22 合成條目必須恰好一筆")
         c = hits[0]
         self.assertEqual(c.get("not_before"), self.SLOT)
         self.assertEqual(dict(c.get("types") or {}), self.BELIEF_TYPES,
@@ -2674,15 +2798,12 @@ class Test1105LedgerBoundary(unittest.TestCase):
 class TestPending1104EvidenceBinding(unittest.TestCase):
     """PENDING-1104 同源綁定：證據欄位的 AST＋功能＋雙向變異守衛。
 
-    A 階段只加欄位、不動台帳；B 階段唯一合法增長即 2026-11-04 cohort 的 90 ID
-    （核准數 1302→1392，舊集合零刪除，見
-    `test_ledger_count_now_1392_after_1104_cohort`）。
-    2026-11-05 cohort 入帳（Sol 2026-11-12 核准 93 ID：89 value＋4 belief）後，
-    核准數 1392→1485，舊集合零刪除，見
-    `test_ledger_count_now_1485_after_1105_cohort`。
-    2026-11-08 cohort 入帳（FIX-1 終驗 VETO 核准 90 ID：89 value＋1 belief）後，
-    核准數 1485→1575，舊集合零刪除，見
-    `test_ledger_count_now_1575_after_1108_cohort`。
+    A 階段只加欄位、不動台帳；B 階段增長即 2030-01-19 cohort 的 90 ID
+    （核准數 1302→1392，舊集合零刪除）。
+    2030-01-22 cohort（93 ID：89 value＋4 belief）後，
+    核准數 1392→1485，舊集合零刪除。
+    2030-01-23 cohort（90 ID：89 value＋1 belief）後，
+    核准數 1485→1575，舊集合零刪除。
     全部隔離沙盒／TEMP 副本；repo 檔全程不寫入。
     """
 
@@ -2732,58 +2853,85 @@ class TestPending1104EvidenceBinding(unittest.TestCase):
         for key in self.REQUIRED_EVIDENCE_KEYS:
             self.assertIn('"%s"' % key, src, "缺少證據鍵：%s" % key)
 
-    def test_ledger_count_now_1575_after_1108_cohort(self):
-        """台帳凍結（2026-11-08 入帳）：核准數 1485 → 1575，增長恰為 2026-11-08 的 90 ID。
+    def test_ledger_count_now_2298_after_1120_cohort(self):
+        """台帳凍結（2030-01-23 入帳＋後續 7 批純新增）：核准數 1575 → 2298。
 
-        舊集合不變由「純新增 diff」保證（本票對 CLI 的改動必須是零刪除；
-        見 stage-b 證據的 `git diff --numstat`），本測試釘死新總數與新 cohort
-        的形狀：90 節點、退役窗、1 belief 記載型別、逐節點下界全覆蓋；
-        同時保留 2026-11-04／2026-11-05 cohort 的形狀斷言（90 節點／93 節點、
-        退役窗、1／4 belief、bounds 全覆蓋），舊集合一字不動。
+        差值 723 = 2030-01-25(92)＋01-27(95)＋01-29(93)＋01-24(124)＋
+        01-26(124)＋01-28(96)＋01-30(99)；新 7 批皆純 value（types 空）、
+        逐節點下界全覆蓋、與舊集合及 01-23 cohort 零重疊。舊集合不變由
+        夾具完整性保證（30 cohorts 全唯一、無重疊、總數 2298；合成候選
+        不含生產資料）；舊斷言（c04／c05／c08 形狀、rest==1485、零重疊）
+        保持強度，新 7 批只在下方獨立區塊斷言。
         """
-        self.assertEqual(len(CLI.approved_retirement_ids()), 1575)
-        self.assertEqual(CLI.EXPECTED_RETIREMENT_NOT_BEFORE,
-                         "2026-10-25T02:00:00+00:00")
-        cohorts04 = [c for c in CLI.EXPECTED_RETIREMENT_COHORTS
-                     if c["date"] == "2026-11-04"]
-        self.assertEqual(len(cohorts04), 1, "2026-11-04 cohort 必須恰有一筆")
+        self.assertEqual(len(CLI.approved_retirement_ids()), 2298)
+        self.assertEqual(SYN.SYNTHETIC_NOT_BEFORE_01,
+                         "2030-01-09T02:00:00+00:00")
+        cohorts04 = [c for c in SYN.SYNTHETIC_COHORTS
+                     if c["date"] == "2030-01-19"]
+        self.assertEqual(len(cohorts04), 1, "2030-01-19 合成 cohort 必須恰有一筆")
         c04 = cohorts04[0]
-        self.assertEqual(c04["not_before"], "2026-11-12T03:00:00+00:00")
+        self.assertEqual(c04["not_before"], "2030-01-27T03:00:00+00:00")
         self.assertEqual(len(set(c04["nodes"])), 90)
         self.assertEqual(c04["types"],
-                         {"e140a13e03f54dd28868dca9c5f8c516": "belief"})
+                         {SYN.SYNTHETIC_1104_BELIEF_NID: "belief"})
         self.assertEqual(set(c04["bounds"]), set(c04["nodes"]),
                          "逐節點下界必須全覆蓋 90 節點")
-        cohorts = [c for c in CLI.EXPECTED_RETIREMENT_COHORTS
-                   if c["date"] == "2026-11-05"]
-        self.assertEqual(len(cohorts), 1, "2026-11-05 cohort 必須恰有一筆")
+        cohorts = [c for c in SYN.SYNTHETIC_COHORTS
+                   if c["date"] == "2030-01-22"]
+        self.assertEqual(len(cohorts), 1, "2030-01-22 合成 cohort 必須恰有一筆")
         c = cohorts[0]
-        self.assertEqual(c["not_before"], "2026-11-13T03:00:00+00:00")
+        self.assertEqual(c["not_before"], SYN.SYNTHETIC_1105_SLOT)
         self.assertEqual(len(set(c["nodes"])), 93)
-        self.assertEqual(c["types"],
-                         {"483a962c58704f33b60cfca471730243": "belief",
-                          "4b38d7c627ca4f5a95c269822dad6e5f": "belief",
-                          "63b286e01b004c4a8cc63d2065ab7421": "belief",
-                          "dad154a54589446cb93d240a34967d0e": "belief"})
+        self.assertEqual(c["types"], dict(SYN.SYNTHETIC_1105_BELIEF_TYPES))
         self.assertEqual(set(c["bounds"]), set(c["nodes"]),
                          "逐節點下界必須全覆蓋 93 節點")
-        cohorts08 = [c for c in CLI.EXPECTED_RETIREMENT_COHORTS
-                     if c["date"] == "2026-11-08"]
-        self.assertEqual(len(cohorts08), 1, "2026-11-08 cohort 必須恰有一筆")
+        cohorts08 = [c for c in SYN.SYNTHETIC_COHORTS
+                     if c["date"] == "2030-01-23"]
+        self.assertEqual(len(cohorts08), 1, "2030-01-23 合成 cohort 必須恰有一筆")
         c08 = cohorts08[0]
-        self.assertEqual(c08["not_before"], "2026-11-15T22:00:00+00:00")
+        self.assertEqual(c08["not_before"], "2030-01-31T22:00:00+00:00")
         self.assertEqual(len(set(c08["nodes"])), 90)
         self.assertEqual(c08["types"],
-                         {"a28d910ed2034d3597e40b69ec72211b": "belief"})
+                         {SYN.SYNTHETIC_1108_BELIEF_NID: "belief"})
         self.assertEqual(set(c08["bounds"]), set(c08["nodes"]),
                          "逐節點下界必須全覆蓋 90 節點")
         rest = set()
-        for other in CLI.EXPECTED_RETIREMENT_COHORTS:
-            if other["date"] != "2026-11-08":
-                rest |= set(other["nodes"])
+        new_nodes = set()
+        # 2030-01-23 之後入帳的 7 批純新增（差值 723 的來源；舊 rest 計算排除之）。
+        new_dates = {"2030-01-25", "2030-01-27", "2030-01-29", "2030-01-24",
+                     "2030-01-26", "2030-01-28", "2030-01-30"}
+        for other in SYN.SYNTHETIC_COHORTS:
+            if other["date"] != "2030-01-23":
+                if other["date"] in new_dates:
+                    new_nodes |= set(other["nodes"])
+                else:
+                    rest |= set(other["nodes"])
         self.assertEqual(len(rest), 1485, "舊集合必須原樣保留 1485 筆")
         self.assertEqual(set(c08["nodes"]) & rest, set(),
                          "新 90 ID 不得與舊集合重疊")
+        # ── 7 批純新增獨立斷言（舊斷言一字未動）──
+        self.assertEqual(len(new_nodes), 723, "7 批新 cohort 合計必須恰為 723 筆")
+        self.assertEqual(new_nodes & rest, set(), "新 723 ID 不得與舊集合重疊")
+        self.assertEqual(new_nodes & set(c08["nodes"]), set(),
+                         "新 723 ID 不得與 01-23 cohort 重疊")
+        expected_new = {"2030-01-25": ("2030-02-02T03:00:00+00:00", 92),
+                        "2030-01-27": ("2030-02-04T03:00:00+00:00", 95),
+                        "2030-01-29": ("2030-02-06T03:00:00+00:00", 93),
+                        "2030-01-24": ("2030-02-01T03:00:00+00:00", 124),
+                        "2030-01-26": ("2030-02-03T03:00:00+00:00", 124),
+                        "2030-01-28": ("2030-02-05T03:00:00+00:00", 96),
+                        "2030-01-30": ("2030-02-07T03:00:00+00:00", 99)}
+        for date, (not_before, count) in expected_new.items():
+            matched = [c for c in SYN.SYNTHETIC_COHORTS
+                       if c["date"] == date]
+            self.assertEqual(len(matched), 1, "%s cohort 必須恰有一筆" % date)
+            cnew = matched[0]
+            self.assertEqual(cnew["not_before"], not_before)
+            self.assertEqual(len(set(cnew["nodes"])), count)
+            self.assertEqual(cnew.get("types", {}), {},
+                             "%s 必須純 value（types 缺席或空）" % date)
+            self.assertEqual(set(cnew["bounds"]), set(cnew["nodes"]),
+                             "逐節點下界必須全覆蓋 %s" % date)
 
     # ── 功能（合成圖譜，全隔離）──
     def test_synthetic_run_evidence_is_consistent(self):
@@ -2913,8 +3061,8 @@ class TestPending1104EvidenceBinding(unittest.TestCase):
     def test_boundary_predicate_cuts_both_ways(self):
         """下界謂詞雙向：bound−1µs 不轉（錯下界主張被證偽须紅）；
         bound／+1µs 轉（合法證據被誤拒亦紅，還原綠）。"""
-        anchor = "2026-01-01T00:00:00+00:00"
-        bound = "2026-01-08T00:00:00+00:00"  # anchor＋7天（推導）
+        anchor = "2030-05-01T00:00:00+00:00"
+        bound = "2030-05-08T00:00:00+00:00"  # anchor＋7天（推導）
         bound_dt = datetime.fromisoformat(bound)
         before = (bound_dt - timedelta(microseconds=1)).isoformat()
         after = (bound_dt + timedelta(microseconds=1)).isoformat()

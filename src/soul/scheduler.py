@@ -2000,8 +2000,24 @@ class SoulScheduler:
         except Exception as e:
             logger.warning(f"[Scheduler] life_thread slot pipeline failed: {e}")
 
-    async def _fire_lifecycle_eval(self, now: datetime) -> None:
+    async def _fire_lifecycle_eval(self, now: datetime) -> str:
         """
+        LC-NIGHT-WRITE-GATE-1 (2026-11-21): 寫前核准 — 夜間老化預設不寫生產。
+        本分支先以 ``generate_lifecycle_candidates`` 在記憶體生成候選批次並
+        算 SHA-256，再憑值守簽發的單槽許可（UTC 槽＋輸入快照＋候選批次三項
+        綁定）決定是否由 ``append_lifecycle_batch_gated`` 整批寫入。
+        缺件、過窗、不符、例外一律零寫入；未核准的批次記「待核准」（含 CLI
+        exit 3 的情形，同樣零寫入，不追認）。CLI 永不取得生產寫入能力。
+
+        回傳狀態（主腦複驗缺陷 #3：生成失敗走獨立錯誤，日誌＋回傳語意區分）：
+          - ``"generate_failed"``：生成失敗（fail-closed，零寫入；**非 no-op、
+            非冪等** —— 不消耗當日冪等鍵，下一 tick 重試）；
+          - ``"noop_empty"``：確實 0 候選（冪等 no-op，零寫入）；
+          - ``"appended"``：憑許可整批寫入；
+          - ``"pending"``：缺件／過窗／不符（待核准，零寫入）；
+          - ``"error"``：非預期例外（fail-closed，零寫入）。
+          - ``"already_evaluated"``：同日已評估（30s tick 重入跳過）。
+
         SOUL-BUG-010-B (2026-10-19): 生命週期自動老化 — night slot 檢查鏈 additive 分支。
 
         掛點（沿用本檔既有 additive 分支慣例，見 _fire_periodic_narrative /
@@ -2022,21 +2038,65 @@ class SoulScheduler:
             return
         today = now.date().isoformat()
         if self._last_lifecycle_eval_date == today:
-            return  # 同日不重複評估（30s tick 重入同一 slot 窗）
+            return "already_evaluated"  # 同日不重複評估（30s tick 重入同一 slot 窗）
         try:
             from datetime import timezone as _tz
 
-            from src.inner_life.elevation_adapter import evaluate_lifecycle_all
+            from src.inner_life import elevation_adapter as _lifecycle_gate
 
-            self._last_lifecycle_eval_date = today  # 先標記，避免評估內部失敗時重入風暴
-            events = evaluate_lifecycle_all(now_ts=now.astimezone(_tz.utc).isoformat())
-            logger.info(
-                f"[Scheduler] [SOUL-BUG-010-B] 生命週期評估完成: {len(events)} 筆轉變"
+            now_utc_iso = now.astimezone(_tz.utc).isoformat()
+            events, batch_sha, input_sha, slot = (
+                _lifecycle_gate.generate_lifecycle_candidates(now_ts=now_utc_iso)
             )
+            if not events:
+                if not batch_sha:
+                    # 生成失敗：獨立錯誤（非 no-op、非冪等）：fail-closed 零寫入，
+                    # 不消耗當日冪等鍵（下一 tick 重試），日誌與回傳都與
+                    # 「0 候選冪等 no-op」區分。
+                    logger.error(
+                        "[Scheduler] [LC-NIGHT-WRITE-GATE-1] 夜間老化生成失敗"
+                        "（fail-closed，零寫入；非冪等 no-op）slot=%s",
+                        slot,
+                    )
+                    return "generate_failed"
+                self._last_lifecycle_eval_date = today  # 確定 0 候選才標記（冪等 no-op）
+                logger.info(
+                    "[Scheduler] [LC-NIGHT-WRITE-GATE-1] 夜間老化：本槽 0 候選"
+                    "（冪等 no-op），零寫入"
+                )
+                return "noop_empty"
+            # 已得確定候選才標記（同日 30s tick 重入不再重複評估；先標記，
+            # 避免後續許可／寫入環節內部失敗時重入風暴）。
+            self._last_lifecycle_eval_date = today
+            permit = _lifecycle_gate.load_lifecycle_write_permit(slot=slot)
+            ok, reason = _lifecycle_gate.append_lifecycle_batch_gated(
+                store_dir=None,
+                events=events,
+                permit=permit,
+                slot=slot,
+                input_snapshot_sha256=input_sha,
+            )
+            if ok:
+                logger.info(
+                    "[Scheduler] [LC-NIGHT-WRITE-GATE-1] 憑單槽許可整批寫入"
+                    " %d 筆（slot=%s batch=%s）",
+                    len(events), slot, batch_sha[:12],
+                )
+                return "appended"
+            else:
+                # 缺件／過窗／不符／例外一律零寫入；未核准的批次記「待核准」
+                # （含 CLI exit 3 的情形：同樣零寫入，不追認）。
+                logger.warning(
+                    "[Scheduler] [LC-NIGHT-WRITE-GATE-1] 待核准：本槽 %d 筆候選"
+                    "零寫入（reason=%s slot=%s batch=%s）",
+                    len(events), reason, slot, batch_sha[:12],
+                )
+                return "pending"
         except Exception as e:
             logger.warning(
                 f"[Scheduler] lifecycle eval failed (fail-closed): {type(e).__name__}: {e}"
             )
+            return "error"
 
     def _compute_next_slot(self, now: datetime) -> tuple[str, datetime]:
         candidates = []

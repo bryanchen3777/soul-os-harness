@@ -1048,6 +1048,12 @@ class TestBoundedAndFrozenDiscipline:
             # tests/infra/test_ei1_scope_registration_guard.py 的 EVIDENCE_FILES
             # 第十 cohort 協議。
             "src/soul_access/evidence.py",
+            # ── LC-NIGHT-WRITE-GATE-1 第四輪修訂（2026-11-21，第十一 cohort）──
+            # 本票新增 1 個已審查非 frozen 檔：strict 讀錯 raise 語意（ENOTDIR
+            # 父鏈確認；僅 FileNotFoundError 回 []）。frozen_dirs 本體未動；
+            # scripts/eval_lifecycle_cli.py 的 --report 守門不在 src/ 下，
+            # 不受本守衛約束（src_changes 只取 src/ 前綴）。
+            "src/inner_life/emergent_projection.py",
         }
         frozen_dirs = (
             "src/agency/stages.py",

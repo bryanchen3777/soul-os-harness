@@ -151,6 +151,19 @@ EVIDENCE_FILES = (
 )
 EXPECTED_EVIDENCE_COHORT_DIGEST = "a687a9a1d99a404099321763ad1de98d4fc94675acf95e93c5799b35e01c8b3c"
 
+# ── LC-NIGHT-WRITE-GATE-1 eleventh cohort (2026-11-21) ────────────────
+# Fixed 1-file cohort: strict read-error semantics for node reads
+# (ENOTDIR parent-chain confirmation on Windows; only true FileNotFoundError
+# returns [] as zero candidates). Precise path, no wildcard.
+# method: sha256(json.dumps(sorted(WRITE_GATE_4_FILES),ensure_ascii=True,separators=(',',':')).encode('utf-8'))
+# computed from THIS fixed list (never from the file under test).
+# NEW / EI2B / SETTLE / S5 / S6 / S7 / SA / SALW / INTERFACE_GAPS / EVIDENCE /
+# original / frozen digests all unchanged.
+WRITE_GATE_4_FILES = (
+    "src/inner_life/emergent_projection.py",
+)
+EXPECTED_WRITE_GATE_4_COHORT_DIGEST = "82924d0c5df32a3926b5c7390f8093fd77d257821e58efd68ce63d1124a57602"
+
 # method: sha256(json.dumps(sorted(allowed),ensure_ascii=True,separators=(',',':')).encode('utf-8'))
 EXPECTED_ORIGINAL_ALLOWED_DIGEST = "e7689f3572cfd1b12ee3499170dc5866b324df773491645bda3147f514088929"
 # method: sha256(json.dumps(frozen_ordered,ensure_ascii=True,separators=(',',':')).encode('utf-8')) in original tuple order
@@ -257,7 +270,8 @@ def validate_scope(source_text: str) -> bool:
     - SALW_FILES (exactly this 1) subset of allowed,
     - INTERFACE_GAPS_FILES (exactly these 2) subset of allowed,
     - EVIDENCE_FILES (exactly this 1) subset of allowed,
-    - the ten cohorts mutually exclusive (pairwise disjoint),
+    - WRITE_GATE_4_FILES (exactly this 1) subset of allowed,
+    - the eleven cohorts mutually exclusive (pairwise disjoint),
     - digest(sorted(allowed - NEW_FILES - EI2B_FILES - SETTLE_FILES - S5_FILES - S6_FILES - S7_FILES - SA_FILES - SALW_FILES - INTERFACE_GAPS_FILES - EVIDENCE_FILES)) == EXPECTED_ORIGINAL_ALLOWED_DIGEST,
     - digest(sorted(EI2B_FILES)) == EXPECTED_EI2B_COHORT_DIGEST,
     - digest(sorted(SETTLE_FILES)) == EXPECTED_SETTLE_COHORT_DIGEST,
@@ -268,6 +282,7 @@ def validate_scope(source_text: str) -> bool:
     - digest(sorted(SALW_FILES)) == EXPECTED_SALW_COHORT_DIGEST,
     - digest(sorted(INTERFACE_GAPS_FILES)) == EXPECTED_INTERFACE_GAPS_COHORT_DIGEST,
     - digest(sorted(EVIDENCE_FILES)) == EXPECTED_EVIDENCE_COHORT_DIGEST,
+    - digest(sorted(WRITE_GATE_4_FILES)) == EXPECTED_WRITE_GATE_4_COHORT_DIGEST,
     - digest(frozen in source order) == EXPECTED_FROZEN_DIGEST.
     Exact-set digest pins unknown wrapper/other-runtime/dir/wildcard/extra-scope.
     """
@@ -430,6 +445,17 @@ def validate_scope(source_text: str) -> bool:
         # list, never from the file under test)
         if _digest_sorted(EVIDENCE_FILES) != EXPECTED_EVIDENCE_COHORT_DIGEST:
             return False
+        # WRITE_GATE_4_FILES fixed one subset, disjoint from all ten earlier cohorts
+        if len(WRITE_GATE_4_FILES) != 1 or len(set(WRITE_GATE_4_FILES)) != 1:
+            return False
+        if set(WRITE_GATE_4_FILES) & (
+            set(NEW_FILES) | set(EI2B_FILES) | set(SETTLE_FILES) | set(S5_FILES) | set(S6_FILES) | set(S7_FILES) | set(SA_FILES) | set(SALW_FILES) | set(INTERFACE_GAPS_FILES) | set(EVIDENCE_FILES)
+        ):
+            return False
+        # eleventh cohort digest pins exactly this one (from this fixed
+        # list, never from the file under test)
+        if _digest_sorted(WRITE_GATE_4_FILES) != EXPECTED_WRITE_GATE_4_COHORT_DIGEST:
+            return False
         allowed_set = set(allowed_list)
         if not set(NEW_FILES) <= allowed_set:
             return False
@@ -451,8 +477,10 @@ def validate_scope(source_text: str) -> bool:
             return False
         if not set(EVIDENCE_FILES) <= allowed_set:
             return False
+        if not set(WRITE_GATE_4_FILES) <= allowed_set:
+            return False
         # old-scope digest must be unchanged (exact set, order-insensitive
-        # via sorted) after removing all TEN cohorts
+        # via sorted) after removing all ELEVEN cohorts
         remainder = (
             allowed_set
             - set(NEW_FILES)
@@ -465,6 +493,7 @@ def validate_scope(source_text: str) -> bool:
             - set(SALW_FILES)
             - set(INTERFACE_GAPS_FILES)
             - set(EVIDENCE_FILES)
+            - set(WRITE_GATE_4_FILES)
         )
         if _digest_sorted(remainder) != EXPECTED_ORIGINAL_ALLOWED_DIGEST:
             return False
@@ -766,6 +795,27 @@ def test_evidence_cohort_digest_matches_fixed_list():
     assert set(EVIDENCE_FILES).isdisjoint(set(INTERFACE_GAPS_FILES))
 
 
+def test_write_gate_4_files_constant_is_exactly_one():
+    assert tuple(WRITE_GATE_4_FILES) == (
+        "src/inner_life/emergent_projection.py",
+    )
+
+
+def test_write_gate_4_cohort_digest_matches_fixed_list():
+    # Pinned from this fixed list, never from the file under test.
+    assert _digest_sorted(WRITE_GATE_4_FILES) == EXPECTED_WRITE_GATE_4_COHORT_DIGEST
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(NEW_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(EI2B_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(SETTLE_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(S5_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(S6_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(S7_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(SA_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(SALW_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(INTERFACE_GAPS_FILES))
+    assert set(WRITE_GATE_4_FILES).isdisjoint(set(EVIDENCE_FILES))
+
+
 def test_real_updated_file_positive():
     src = _read_target_source()
     assert validate_scope(src) is True
@@ -923,6 +973,37 @@ def test_ninth_cohort_does_not_absorb_tenth():
     src = _read_target_source()
     allowed = _current_allowed_list(src)
     trimmed = [s for s in allowed if s not in set(EVIDENCE_FILES)]
+    mutated = _with_modified_scope(src, new_allowed=trimmed)
+    assert validate_scope(mutated) is False
+
+
+def test_eleventh_cohort_is_required():
+    # Removing WRITE_GATE_4_FILES while keeping all ten earlier cohorts
+    # must still fail: the emergent_projection.py registration is required,
+    # not optional.
+    src = _read_target_source()
+    allowed = _current_allowed_list(src)
+    trimmed = [s for s in allowed if s not in set(WRITE_GATE_4_FILES)]
+    mutated = _with_modified_scope(src, new_allowed=trimmed)
+    assert validate_scope(mutated) is False
+
+
+def test_eleventh_cohort_does_not_absorb_tenth():
+    # Removing EVIDENCE_FILES while keeping WRITE_GATE_4_FILES must
+    # still fail: both cohorts are required, mutually exclusive.
+    src = _read_target_source()
+    allowed = _current_allowed_list(src)
+    trimmed = [s for s in allowed if s not in set(EVIDENCE_FILES)]
+    mutated = _with_modified_scope(src, new_allowed=trimmed)
+    assert validate_scope(mutated) is False
+
+
+def test_tenth_cohort_does_not_absorb_eleventh():
+    # Removing WRITE_GATE_4_FILES while keeping EVIDENCE_FILES must
+    # still fail (mirror direction of the absorbency check).
+    src = _read_target_source()
+    allowed = _current_allowed_list(src)
+    trimmed = [s for s in allowed if s not in set(WRITE_GATE_4_FILES)]
     mutated = _with_modified_scope(src, new_allowed=trimmed)
     assert validate_scope(mutated) is False
 

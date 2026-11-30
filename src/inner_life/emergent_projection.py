@@ -89,11 +89,22 @@ def _resolve_store_dir(store_dir: Optional[Any]) -> Path:
     return data_root() / "elevation"
 
 
-def load_elevation_nodes(store_dir: Optional[Any] = None) -> List[dict]:
+def load_elevation_nodes(
+    store_dir: Optional[Any] = None, *, strict: bool = False
+) -> List[dict]:
     """读 ``elevation_nodes.jsonl``（append-only JSONL），返回原始 dict 列表。
 
     失败隔离：文件不存在 / 读失败 / 单行解析失败 → 记录 debug 并跳过该行，
-    **绝不 raise**（fail-silent，不阻塞 prompt 组装主路径）。
+    **默认绝不 raise**（fail-silent，不阻塞 prompt 组装主路径）。
+
+    ``strict=True``（LC-NIGHT-WRITE-GATE-1 第三輪修訂，主腦三驗缺陷 #3；
+    第四輪修訂明確豁免口徑：僅 ``FileNotFoundError``）：
+    仅供生命周期**生成**路径（``_generate_lifecycle_events``）使用 —— 节点
+    文件读取失败（``OSError``，真正的缺檔 ``FileNotFoundError`` 除外：缺檔仍
+    回 ``[]`` 表「零候选」）时直接 raise 原异常，由调用端按**生成失败**处理（scheduler 回独立错误
+    ``generate_failed``，不耗当日幂等键、可重试），**不得**把读错当成
+    「零候选」报成冪等 no-op。5 个 prompt 消费端一律沿用默认
+    ``strict=False``（fail-silent 语义不变）。
 
     **SOUL-BUG-010 生命周期 overlay（单点收敛）**：本函数是全库**唯一**的节点读取
     入口定义，5 个消费端（elevation_adapter 升华 / project_emergent 投影 /
@@ -108,12 +119,17 @@ def load_elevation_nodes(store_dir: Optional[Any] = None) -> List[dict]:
     Returns:
         list[dict]：每行一个节点 dict（node_id / node_type / content /
         confidence / agent_id / created_ts 等原始字段）；无数据或失败回 []。
+        ``strict=True`` 时节点文件读取失败（缺文件除外）改为 raise 原异常。
     """
     resolved_dir = _resolve_store_dir(store_dir)
     path = resolved_dir / NODES_FILENAME
     nodes: List[dict] = []
-    if not path.exists():
-        return nodes
+    # 🔴 LC-NIGHT-WRITE-GATE-1 第四輪修訂（四驗#2）：不得用 ``path.exists()``
+    #    先探路 —— 它在 ENOTDIR（父級不是目錄）等 OSError 下回 False，會把
+    #    「讀錯」誤當「缺檔」回 []，排程再報成冪等 no-op 並耗掉當日冪等鍵。
+    #    直接開檔：只豁免真正的缺檔（``FileNotFoundError``，含父目錄缺失）回
+    #    [] 表「零候選」；其餘 OSError（含 ENOTDIR／IsADirectoryError／
+    #    PermissionError —— 目錄佔位一律視為失敗，不是缺檔）走下述 strict 語意。
     try:
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
@@ -127,7 +143,34 @@ def load_elevation_nodes(store_dir: Optional[Any] = None) -> List[dict]:
                     continue
                 if isinstance(record, dict):
                     nodes.append(record)
+    except FileNotFoundError as exc:
+        # 缺檔 ⇒ 零候選（與改動前逐位元相同的舊語意）。但有一個平台陷阱：
+        # Windows 會把 ENOTDIR（父級被檔案擋住）**也**報成 FileNotFoundError
+        # （Linux 才給 NotADirectoryError），且 ``path.exists()`` 對兩者都回
+        # False ⇒ 只看異常類型會在 Windows 上繼續把 ENOTDIR 誤當缺檔。
+        # 故沿父鏈向上確認：若首個存在的祖先不是目錄 ⇒ 不是缺檔，是路徑被
+        # 檔案擋住 ⇒ 按讀錯處理（strict raise／非 strict 警告＋回 []）。
+        _probe = path.parent
+        _blocked = False
+        while True:
+            if _probe.exists():
+                _blocked = not _probe.is_dir()
+                break
+            _parent = _probe.parent
+            if _parent == _probe:
+                break
+            _probe = _parent
+        if not _blocked:
+            return nodes
+        if strict:
+            raise
+        logger.warning("elevation nodes path blocked (%s): %s", path, exc)
+        return []
     except OSError as exc:
+        if strict:
+            # 生成路径专属：节点读错必须以失败路径上报（raise 原异常），
+            # 不得回 [] 冒充「零候选」（否则排程耗掉当日幂等键）。
+            raise
         logger.warning("elevation nodes read failed (%s): %s", path, exc)
         return []
     # SOUL-BUG-010：生命周期 overlay 单点收敛（纯函数，不原地改本列表元素）。

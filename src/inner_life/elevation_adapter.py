@@ -25,6 +25,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import threading
+import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -420,16 +423,102 @@ def _to_input(
 # ─────────────────────────────────────────────────────────────────────
 
 
+# ─────────────────────────────────────────────────────────────────────
+# LC-NIGHT-WRITE-GATE-1 第二輪修訂：三檔寫入互斥（主腦複驗缺陷 #1）
+# ─────────────────────────────────────────────────────────────────────
+#
+# 節點／邊／sidecar 三檔寫者＋候選生成＋許可校驗＋提交共用同一把鎖：
+#   - 生成（快照＋評估）與提交（重驗＋校驗＋寫入）互斥；
+#   - 重驗與提交在同一臨界區內不可分割（持鎖期間無持鎖寫者能插入）；
+#   - 未持鎖的歷史寫者由提交前二次重驗擋下（快照漂移 ⇒ 零寫入）。
+_LIFECYCLE_WRITE_LOCK = threading.Lock()
+
+
 def _append_jsonl(path: Path, records: Sequence[dict]) -> bool:
-    """append-only 追加 JSONL 行；写失败只告警 + 返回 False，绝不 raise。"""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as fh:
-            for record in records:
-                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    """append-only 追加 JSONL 行；写失败只告警 + 返回 False，绝不 raise。
+
+    持 :data:`_LIFECYCLE_WRITE_LOCK` 寫入（三檔寫者共用互斥；見上）。
+    """
+    with _LIFECYCLE_WRITE_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                for record in records:
+                    fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            return True
+        except OSError as exc:  # 失败隔离：不阻断升华主路径
+            logger.warning("elevation store write failed (%s): %s", path, exc)
+            return False
+
+
+def _append_jsonl_atomic(path: Path, records: Sequence[dict]) -> bool:
+    """整批原子提交 lifecycle sidecar：要麼全寫，要麼全不寫（失敗無殘留）。
+
+    先在記憶體內序列化全部記錄（序列化失敗 ⇒ 未觸碰磁碟），再把「原檔位元組
+    ＋整批負載」寫進同目錄暫存檔並 ``os.replace`` 原子換上；任何 OSError ⇒
+    盡力清除暫存檔、原檔位元組不變，回 False。呼叫端禁吞回傳值。
+
+    適用 lifecycle sidecar（單寫者、小檔）；升華熱路徑（nodes/edges）沿用
+    :func:`_append_jsonl`，不改其效能特徵。
+
+    持 :data:`_LIFECYCLE_WRITE_LOCK` 寫入（三檔寫者共用互斥）；已持鎖的
+    呼叫端（:func:`append_lifecycle_batch_gated` 的重驗＋提交臨界區）請改呼
+    :func:`_append_jsonl_atomic_locked`，避免重複加鎖。
+    """
+    with _LIFECYCLE_WRITE_LOCK:
+        return _append_jsonl_atomic_locked(path, records)
+
+
+def _append_jsonl_atomic_locked(path: Path, records: Sequence[dict]) -> bool:
+    """原子提交核心（呼叫端必須已持有 :data:`_LIFECYCLE_WRITE_LOCK`）。
+
+    🔴 讀語意（主腦複驗缺陷 #2）：僅「確定缺檔」（``FileNotFoundError``）
+    才可視為空檔新建；其餘讀錯（權限、IO 等 ``OSError``）一律失敗回 False、
+    原檔位元組不變 —— 不得把任何讀錯都當空檔，否則替換成功便覆蓋既有紀錄。
+    """
+    batch = list(records or [])
+    if not batch:
         return True
-    except OSError as exc:  # 失败隔离：不阻断升华主路径
-        logger.warning("elevation store write failed (%s): %s", path, exc)
+    try:
+        payload = "".join(
+            json.dumps(record, ensure_ascii=False, default=str) + "\n"
+            for record in batch
+        )
+    except (TypeError, ValueError) as exc:  # 序列化失敗：未觸碰磁碟
+        logger.warning("atomic append 序列化失敗（未觸碰 %s）: %s", path, exc)
+        return False
+    tmp_path: Optional[Path] = None
+    try:
+        target = Path(path)
+        try:
+            current = target.read_bytes()
+        except FileNotFoundError:
+            current = b""
+        except OSError as exc:
+            logger.warning(
+                "atomic append 讀原檔失敗（%s 原檔不變，零寫入）: %s", path, exc
+            )
+            return False
+        if current and not current.endswith(b"\n"):
+            current += b"\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.parent / (
+            "%s.tmp.%d.%s" % (target.name, os.getpid(), uuid.uuid4().hex)
+        )
+        with open(tmp_path, "wb") as fh:
+            fh.write(current)
+            fh.write(payload.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        return True
+    except OSError as exc:  # 失敗隔離：原檔位元組不變，不阻断主路径
+        logger.warning("atomic append 失敗（%s 原檔不變）: %s", path, exc)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         return False
 
 
@@ -764,6 +853,75 @@ def _resolve_store_dir(store_dir: Optional[Any]) -> Path:
     return data_root() / ELEVATION_DIR_NAME
 
 
+def _production_store_candidates() -> list:
+    """五類生產 store 目錄候選（純路徑，不建檔、不讀寫、不觸 mkdir）。
+
+    🔴 五驗#1b：``evaluate_lifecycle_all`` 的舊直寫入口以往允許
+    ``store_dir=None`` 落回預設生產（鐵律 12 的反面教材：呼叫端一個「沒傳」
+    就寫生產）。本函式列出全部五類生產目錄，供舊入口硬拒：
+      1. ``production_data_root()``（與 ``SOUL_OS_DATA_DIR`` 無關的預設根）；
+      2. ``production_data_root() / elevation``；
+      3. repo 內實體生產目錄（本檔路徑錨定，與 cwd／env 無關）；
+      4. ``SOUL_OS_DATA_DIR`` 指向的資料根（若有設）及其 ``elevation`` 子目錄
+         —— 測試行程的快取生產根與 CLI 子行程即時重讀值可能漂移（鐵律 12
+         事故），故兩邊都列，不比對「漂移的兩個值」，只比對解析後的路徑；
+      5. 🔴 六驗#1b：行程已快取的 ``_DATA_ROOT``（若有）及其 ``elevation``
+         子目錄 —— 環境根變更而快取未清時，舊快取值仍是真實生產根；只比
+         env 即時值會漏掉它。唯讀模組全域（``data_root()`` 才會建目錄，
+         讀 ``_DATA_ROOT`` 全域本身不觸 mkdir）。
+    """
+    candidates: list = []
+    try:
+        from src.paths import production_data_root
+
+        candidates.append(production_data_root())
+        candidates.append(production_data_root() / ELEVATION_DIR_NAME)
+    except Exception:
+        pass
+    try:
+        candidates.append(
+            Path(__file__).resolve().parents[2] / "data" / ELEVATION_DIR_NAME
+        )
+    except Exception:
+        pass
+    try:
+        env_root = os.environ.get("SOUL_OS_DATA_DIR")
+        if env_root:
+            candidates.append(Path(env_root))
+            candidates.append(Path(env_root) / ELEVATION_DIR_NAME)
+    except Exception:
+        pass
+    try:
+        from src import paths as _paths_mod
+
+        _cached = _paths_mod._DATA_ROOT
+        if _cached is not None:
+            candidates.append(Path(_cached))
+            candidates.append(Path(_cached) / ELEVATION_DIR_NAME)
+    except Exception:
+        pass
+    return candidates
+
+
+def _is_production_store_dir(resolved: Path) -> bool:
+    """解析後路徑是否落在五類生產目錄任一之內（等於或是子路徑）。
+
+    只做路徑字串／resolve 比對，不建檔、不讀寫（生產三檔零觸碰）。
+    """
+    try:
+        rp = resolved.resolve()
+    except OSError:
+        return True  # 解析失敗 ⇒ fail-closed：當生產處理（拒收）
+    for prod in _production_store_candidates():
+        try:
+            pp = prod.resolve()
+        except OSError:
+            continue
+        if rp == pp or pp in rp.parents:
+            return True
+    return False
+
+
 class ElevationObserver:
     """可接在写路径之后的旁路观察者（触发点接线）。
 
@@ -885,6 +1043,7 @@ def _rebuild_engine_for(
     *,
     agent_id: str,
     llm: Any,
+    enable_disk_trace: bool = True,
 ) -> InternalizingEngine:
     """为该 agent 重建 ``InternalizingEngine`` 注册表（只加载该 agent 的数据）。
 
@@ -896,11 +1055,20 @@ def _rebuild_engine_for(
       结构，anti-runaway／INV-2）；**跨候选维度不互相吃证据**
       （ELEVATION-FIX-A-1／契约 §3 方案 A、OQ-1 裁定）。soul node 自身的边
       不加载（elevate 只聚合 pattern 证据，无需）。
+
+    - ``enable_disk_trace=False`` ⇒ 引擎 ``trace_writer=None``（上游 no-op
+      約定）：候選生成路徑**零落盤**（連 trace 也不寫）；升華主路徑沿用預設
+      True（已核准的寫入，不動）。
     """
+    trace_writer = (
+        ElevationTraceWriter(str(store_dir / TRACE_FILENAME))
+        if enable_disk_trace
+        else None
+    )
     engine = InternalizingEngine(
         llm=llm,
         agent_id=agent_id,
-        trace_writer=ElevationTraceWriter(str(store_dir / TRACE_FILENAME)),
+        trace_writer=trace_writer,
     )
     soul_node_ids = {
         n["node_id"] for n in nodes if n.get("node_type") in SOUL_NODE_TYPES
@@ -2076,6 +2244,80 @@ def _inject_support_anchor(engine: Any, anchor_by_node: Dict[str, str]) -> int:
     return changed
 
 
+def _generate_lifecycle_events(resolved_dir: Path, now_iso: str) -> List[dict]:
+    """純生成：評估全部節點並回傳轉變事件（LC-NIGHT-WRITE-GATE-1 拆分）。
+
+    與 :func:`evaluate_lifecycle_all` 共用同一評估核心，但**不寫任何檔案**
+    （不 append sidecar、不碰節點檔）。夜間排程先以本函式生成候選批次並
+    算 SHA-256，再憑值守簽發的單槽許可決定是否寫入。
+
+    🔴 零落盤：引擎以 ``enable_disk_trace=False``（``trace_writer=None``，
+    上游 no-op 約定）重建 ⇒ ``node_state_changed`` 等 trace 事件只留在記憶
+    體，未核准的候選**連 trace 也不寫**。
+
+    失敗時直接 raise，由呼叫端 fail-closed 處理（本函式自身不吞例外；
+    ``evaluate_lifecycle_all`` 的外層 try 與 ``generate_lifecycle_candidates``
+    的內層 try 各自負責兜底）。節點讀取採 ``strict=True``（讀錯即 raise，
+    不得當零候選；缺檔仍回空表零候選）。
+    """
+    from .emergent_projection import load_elevation_nodes
+
+    nodes = load_elevation_nodes(resolved_dir, strict=True)
+    edges = _load_edges(resolved_dir)
+    if not nodes:
+        return []
+
+    anchor_by_node = _support_anchor_by_node(edges)
+    agent_ids = sorted({n.get("agent_id", "default") for n in nodes})
+
+    events: List[dict] = []
+    for agent_id in agent_ids:
+        engine = _rebuild_engine_for(
+            resolved_dir,
+            nodes,
+            edges,
+            agent_id=agent_id,
+            llm=None,
+            enable_disk_trace=False,
+        )
+        injected = _inject_support_anchor(engine, anchor_by_node)
+        before = {n.node_id: n.lifecycle_state for n in engine._nodes.values()}
+        changed = engine.evaluate_lifecycle(now_ts=now_iso)
+        for node in changed:
+            anchor = None
+            # 盡量記錄引擎實際採用的錨點（引擎私有方法，缺失時退回自算值）
+            anchor_fn = getattr(engine, "_lifecycle_anchor", None)
+            if callable(anchor_fn):
+                try:
+                    anchor = anchor_fn(node, now_iso)
+                except Exception:  # noqa: BLE001 — 錨點取不到不影響轉變記錄
+                    anchor = None
+            if anchor is None:
+                anchor = anchor_by_node.get(node.node_id)
+            events.append({
+                "ts": now_iso,
+                "node_id": node.node_id,
+                "event": "lifecycle_transition",
+                # 🔴 `lifecycle_state` 是 overlay **實際讀取**的欄位
+                # （`lifecycle_overlay._reduce_events` 只認這個 key；
+                #  少它則事件會被整個忽略，狀態永遠不生效）。
+                #  before/after 保留作審計用。
+                "lifecycle_state": node.lifecycle_state,
+                "lifecycle_state_before": before.get(node.node_id, "active"),
+                "lifecycle_state_after": node.lifecycle_state,
+                "anchor_ts": anchor,
+                "reason": "no_new_support_evidence",
+                "agent_id": agent_id,
+                "node_type": node.node_type,
+            })
+        logger.info(
+            "[lifecycle] agent=%s injected_anchors=%d transitions=%d",
+            agent_id, injected, len(changed),
+        )
+
+    return events
+
+
 def evaluate_lifecycle_all(
     *,
     store_dir: Optional[Any] = None,
@@ -2099,70 +2341,40 @@ def evaluate_lifecycle_all(
 
     失敗隔離：整體包 ``try/except Exception`` → warning（帶 traceback）
     並回傳 ``[]``，**絕不讓生命週期評估中斷任何既有主路徑**。
+
+    🔴 LC-NIGHT-WRITE-GATE-1：本函式保持「呼叫即寫」的既有語意（CLI 沙盒
+    與既有測試依賴它；傳入明確 ``store_dir`` 即由呼叫端對寫入負責）。
+    夜間生產排程**不再呼叫本函式**，改走
+    :func:`generate_lifecycle_candidates` ＋ :func:`append_lifecycle_batch_gated`
+    （寫前核准，預設不寫）。
+
+    🔴 五驗#1b（結構性移除寫入能力）：``store_dir`` 省略（``None``）或解析後
+    落在五類生產目錄（見 :func:`_production_store_candidates`）任一之內 ⇒
+    直接 ``raise RuntimeError``（**在任何 try／IO 之前**，不被 fail-closed
+    吞掉 ⇒ 不可能經舊入口寫生產）。CLI 沙盒／測試傳明確沙盒 tmp 呼叫不受影響。
     """
+    if store_dir is None:
+        raise RuntimeError(
+            "evaluate_lifecycle_all: store_dir 省略即落回預設生產寫入 —— "
+            "該能力已結構性移除；呼叫端必須傳入明確的沙盒／隔離 tmp 目錄"
+        )
     resolved_dir = _resolve_store_dir(store_dir)
+    if _is_production_store_dir(resolved_dir):
+        raise RuntimeError(
+            "evaluate_lifecycle_all: 拒絕寫入生產目錄 %s —— "
+            "舊入口不再具備生產寫入能力；請走閘控提交或傳沙盒 tmp" % resolved_dir
+        )
     try:
-        from .emergent_projection import load_elevation_nodes
         from .lifecycle_overlay import LIFECYCLE_EVENTS_FILENAME
 
-        nodes = load_elevation_nodes(resolved_dir)
-        edges = _load_edges(resolved_dir)
-        if not nodes:
-            return []
-
-        anchor_by_node = _support_anchor_by_node(edges)
-        agent_ids = sorted({n.get("agent_id", "default") for n in nodes})
         now_iso = now_ts or datetime.now(timezone.utc).isoformat()
-
-        events: List[dict] = []
-        for agent_id in agent_ids:
-            engine = _rebuild_engine_for(
-                resolved_dir,
-                nodes,
-                edges,
-                agent_id=agent_id,
-                llm=None,
-            )
-            injected = _inject_support_anchor(engine, anchor_by_node)
-            before = {n.node_id: n.lifecycle_state for n in engine._nodes.values()}
-            changed = engine.evaluate_lifecycle(now_ts=now_iso)
-            for node in changed:
-                anchor = None
-                # 盡量記錄引擎實際採用的錨點（引擎私有方法，缺失時退回自算值）
-                anchor_fn = getattr(engine, "_lifecycle_anchor", None)
-                if callable(anchor_fn):
-                    try:
-                        anchor = anchor_fn(node, now_iso)
-                    except Exception:  # noqa: BLE001 — 錨點取不到不影響轉變記錄
-                        anchor = None
-                if anchor is None:
-                    anchor = anchor_by_node.get(node.node_id)
-                events.append({
-                    "ts": now_iso,
-                    "node_id": node.node_id,
-                    "event": "lifecycle_transition",
-                    # 🔴 `lifecycle_state` 是 overlay **實際讀取**的欄位
-                    # （`lifecycle_overlay._reduce_events` 只認這個 key；
-                    #  少它則事件會被整個忽略，狀態永遠不生效）。
-                    #  before/after 保留作審計用。
-                    "lifecycle_state": node.lifecycle_state,
-                    "lifecycle_state_before": before.get(node.node_id, "active"),
-                    "lifecycle_state_after": node.lifecycle_state,
-                    "anchor_ts": anchor,
-                    "reason": "no_new_support_evidence",
-                    "agent_id": agent_id,
-                    "node_type": node.node_type,
-                })
-            logger.info(
-                "[lifecycle] agent=%s injected_anchors=%d transitions=%d",
-                agent_id, injected, len(changed),
-            )
+        events = _generate_lifecycle_events(resolved_dir, now_iso)
 
         if events:
-            # `_append_jsonl` 自帶失敗隔離（OSError → warning → False），
-            # 故這裡**主動檢查回傳值**：寫入失敗時明確記 warning，
-            # 否則「評估成功但事件沒落地」會完全靜默。
-            if not _append_jsonl(resolved_dir / LIFECYCLE_EVENTS_FILENAME, events):
+            # 原子提交自帶失敗隔離（OSError → warning → False），故這裡**主動
+            # 檢查回傳值**：寫入失敗時明確記 warning，否則「評估成功但事件沒
+            # 落地」會完全靜默。
+            if not _append_jsonl_atomic(resolved_dir / LIFECYCLE_EVENTS_FILENAME, events):
                 logger.warning(
                     "[lifecycle] %d 筆轉變寫入 %s 失敗（事件未落地）",
                     len(events), LIFECYCLE_EVENTS_FILENAME,
@@ -2183,16 +2395,268 @@ def evaluate_lifecycle_all(
         return []
 
 
+# ─────────────────────────────────────────────────────────────────────
+# LC-NIGHT-WRITE-GATE-1：夜間老化「寫前核准」閘（寫前核准，預設不寫）
+# ─────────────────────────────────────────────────────────────────────
+#
+# 背景：夜槽排程曾直接呼叫全量評估（預設寫生產），阻斷沒有執行抓手
+# （289 筆照寫生產）。從此夜間老化**預設不寫生產**：
+# 先由 :func:`generate_lifecycle_candidates` 在記憶體生成候選批次並算
+# SHA-256，再由 :func:`append_lifecycle_batch_gated` 憑值守簽發的單槽許可
+# 決定是否整批寫入。缺件、過窗、不符、例外一律零寫入。
+#
+# 許可（僅值守可寫的運維設定；排程器**只讀不寫**）：
+#   ``<permit_dir>/permit_<UTC-slot>.json``，欄位：
+#     slot（UTC 日期）/ input_snapshot_sha256 / batch_sha256 /
+#     cli_exit（必須為 0；CLI exit 3「待核准」同樣零寫入，不追認）/
+#     cli_sha256（稽核用：值守簽發前比對 CLI 證據的同版雜湊）/
+#     issued_by / issued_at（稽核用，不參與校驗）。
+# ``permit_dir`` 預設 ``data_root()/ops/lifecycle_write_permits``，可用
+# 覆寫（測試隔離用，鍵名見 LIFECYCLE_WRITE_PERMIT_DIR_ENV）。CLI 永不取得生產
+# 寫入能力（CLI 只寫自建沙盒；見沙盒評估命令列入口）。
+
+#: 運維許可目錄的 env 覆寫鍵（排程器只讀；簽發由值守經運維通道寫入）。
+LIFECYCLE_WRITE_PERMIT_DIR_ENV = "SOUL_OS_LIFECYCLE_PERMIT_DIR"
+
+
+def _is_hex64(value: Any) -> bool:
+    """是否為 64 位十六進位雜湊字串（許可欄位格式檢查用）。"""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdefABCDEF" for c in value)
+    )
+
+
+def lifecycle_batch_sha256(events: Sequence[dict]) -> str:
+    """候選批次 SHA-256（許可綁定用）：**只排除事件 ``ts``**。
+
+    其餘欄位與重複筆全部保留、``sort_keys`` 正規化——同一輸入快照下，CLI
+    沙盒評估與夜槽排程評估算出**同一個值**（``ts`` 不同不影響比對）。
+    """
+    canonical = [
+        {k: v for k, v in e.items() if k != "ts"} if isinstance(e, dict) else e
+        for e in events
+    ]
+    payload = json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def lifecycle_input_snapshot_sha256(store_dir: Optional[Any] = None) -> str:
+    """實際輸入快照 SHA-256：節點／邊／sidecar 三檔原始位元組串接雜湊。
+
+    缺檔／讀失敗以 ``b"<missing:name>"`` 佔位（仍可比對）。與 CLI 證據
+    ``permit_binding.input_snapshot_sha256`` 同一口徑——沙盒是來源的位元組
+    拷貝，故兩者相等；快照漂移（簽發後輸入又被改動）⇒ 比對不符 ⇒ 零寫入。
+    """
+    from .lifecycle_overlay import LIFECYCLE_EVENTS_FILENAME
+
+    resolved = _resolve_store_dir(store_dir)
+    digest = hashlib.sha256()
+    for _name in (NODES_FILENAME, EDGES_FILENAME, LIFECYCLE_EVENTS_FILENAME):
+        try:
+            _raw = (resolved / _name).read_bytes()
+        except OSError:
+            _raw = b"<missing:" + _name.encode("utf-8") + b">"
+        digest.update(len(_raw).to_bytes(8, "big"))
+        digest.update(_raw)
+    return digest.hexdigest()
+
+
+def lifecycle_permit_dir(permit_dir: Optional[Any] = None) -> Path:
+    """許可目錄解析：顯式傳入 ＞ ``SOUL_OS_LIFECYCLE_PERMIT_DIR`` ＞ 預設。"""
+    if permit_dir is not None:
+        return Path(permit_dir)
+    env = os.environ.get(LIFECYCLE_WRITE_PERMIT_DIR_ENV)
+    if env:
+        return Path(env)
+    from src.paths import data_root
+
+    return data_root() / "ops" / "lifecycle_write_permits"
+
+
+def lifecycle_permit_path(slot: str, permit_dir: Optional[Any] = None) -> Path:
+    """單槽許可檔路徑：``<permit_dir>/permit_<UTC-slot>.json``。"""
+    return lifecycle_permit_dir(permit_dir) / ("permit_%s.json" % slot)
+
+
+def load_lifecycle_write_permit(
+    *,
+    slot: str,
+    permit_dir: Optional[Any] = None,
+) -> Optional[dict]:
+    """唯讀載入單槽許可：缺件／壞 JSON／非 dict 一律回 ``None``（零寫入）。
+
+    🔴 本函式**只讀**：函式內無任何寫入呼叫（AST 守衛釘住）；排程器取得
+    許可的唯一入口，簽發一律由值守經運維通道寫入。
+    """
+    try:
+        raw = lifecycle_permit_path(slot, permit_dir).read_bytes()
+    except OSError:
+        return None
+    try:
+        permit = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return permit if isinstance(permit, dict) else None
+
+
+def _utc_slot_of(now_iso: Optional[str]) -> str:
+    """評估時鐘 → UTC 槽日期（``YYYY-MM-DD``）；壞值退回當下 UTC 日。"""
+    try:
+        dt = datetime.fromisoformat(now_iso) if now_iso else None
+    except (ValueError, TypeError):
+        dt = None
+    if dt is None:
+        return datetime.now(timezone.utc).date().isoformat()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).date().isoformat()
+
+
+def generate_lifecycle_candidates(
+    *,
+    store_dir: Optional[Any] = None,
+    now_ts: Optional[str] = None,
+) -> tuple:
+    """生成候選批次（純生成，零寫入）。
+
+    回傳 ``(events, batch_sha256, input_snapshot_sha256, slot)``：
+      - ``events``：轉變事件清單（記憶體內，不寫檔）；
+      - ``batch_sha256``：:func:`lifecycle_batch_sha256`（只排除 ``ts``）；
+      - ``input_snapshot_sha256``：生成前的輸入快照（生成不寫檔，故等於
+        寫前狀態）；
+      - ``slot``：評估時鐘的 UTC 槽日期。
+
+    生成失敗 ⇒ 空批次 ``([], "", input_sha, slot)``（fail-closed，零寫入）。
+    注意失敗形狀的 ``batch_sha256`` 為空字串，與「確實無轉變」的正常空批次
+    （雜湊為 ``[]`` 的 SHA-256）可區分 —— 排程器據此把生成失敗走獨立錯誤，
+    不得報成冪等 no-op。
+
+    快照＋評估全程持 :data:`_LIFECYCLE_WRITE_LOCK`（與提交臨界區同一把鎖），
+    生成所見為穩定視圖。
+    """
+    resolved_dir = _resolve_store_dir(store_dir)
+    with _LIFECYCLE_WRITE_LOCK:
+        input_sha = lifecycle_input_snapshot_sha256(resolved_dir)
+        now_iso = now_ts or datetime.now(timezone.utc).isoformat()
+        slot = _utc_slot_of(now_iso)
+        try:
+            events = _generate_lifecycle_events(resolved_dir, now_iso)
+        except Exception as exc:  # noqa: BLE001 — fail-closed：生成失敗 ⇒ 空批次（零寫入）
+            logger.warning(
+                "generate_lifecycle_candidates failed (零寫入): %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return [], "", input_sha, slot
+    return events, lifecycle_batch_sha256(events), input_sha, slot
+
+
+def validate_lifecycle_write_permit(
+    permit: Optional[dict],
+    *,
+    slot: str,
+    input_snapshot_sha256: str,
+    batch_sha256: str,
+) -> tuple:
+    """校驗單槽許可：三項綁定（UTC 槽／輸入快照／候選批次）全符＋exit 0 才放行。
+
+    回傳 ``(ok, reason)``；reason 供排程日誌與測試斷言：
+    ``missing_permit``／``slot_mismatch``（過窗）／``cli_exit_not_zero``
+    （含 exit 3「待核准」）／``cli_version_missing``／
+    ``input_snapshot_mismatch``（快照漂移）／``batch_mismatch``／``ok``。
+    """
+    if not isinstance(permit, dict):
+        return False, "missing_permit"
+    if permit.get("slot") != slot:
+        return False, "slot_mismatch"
+    # 🔴 嚴驗退出碼語意：JSON 布林 ``false`` 在 Python ``False == 0`` 為真，
+    # 故 ``!= 0`` 會把未核准的 ``false`` 誤判成 exit 0。必須先驗型別。
+    cli_exit = permit.get("cli_exit")
+    if type(cli_exit) is not int or cli_exit != 0:
+        return False, "cli_exit_not_zero"
+    if not _is_hex64(permit.get("cli_sha256")):
+        return False, "cli_version_missing"
+    if permit.get("input_snapshot_sha256") != input_snapshot_sha256:
+        return False, "input_snapshot_mismatch"
+    if permit.get("batch_sha256") != batch_sha256:
+        return False, "batch_mismatch"
+    return True, "ok"
+
+
+def append_lifecycle_batch_gated(
+    *,
+    store_dir: Optional[Any] = None,
+    events: Sequence[dict],
+    permit: Optional[dict],
+    slot: str,
+    input_snapshot_sha256: str,
+) -> tuple:
+    """唯一生產 append 點：核對「該次已生成的同一批」與許可三項綁定，全符才整批寫。
+
+    - 不重算候選：只對傳入的 ``events`` 算雜湊並比對許可的 ``batch_sha256``
+      （生成只發生一次，在 :func:`generate_lifecycle_candidates` 內）。
+    - 🔴 寫前重驗（與整批提交不可分割）：寫入時刻重新計算輸入快照並以現算
+      值校驗許可，**不信任**呼叫端傳入的 ``input_snapshot_sha256``；傳入值與
+      現算值不符 ⇒ 生成後輸入被改動（快照漂移）⇒ 零寫入。
+    - 🔴 重驗＋提交同一臨界區（主腦複驗缺陷 #1）：快照重驗、許可校驗、
+      提交前二次重驗、原子寫入全程持 :data:`_LIFECYCLE_WRITE_LOCK`（與生成
+      及三檔寫者同一把鎖）。提交前一刻再算一次快照並與重驗值比對 —— 任何
+      在重驗之後插入的寫入（即使繞過互斥）⇒ 快照漂移 ⇒ 零寫入。
+    - 空批次／缺件／過窗／不符／寫入失敗一律零寫入並回原因。
+    """
+    from .lifecycle_overlay import LIFECYCLE_EVENTS_FILENAME
+
+    batch = list(events or [])
+    if not batch:
+        return False, "empty_batch"
+    resolved_dir = _resolve_store_dir(store_dir)
+    with _LIFECYCLE_WRITE_LOCK:
+        fresh_input_sha = lifecycle_input_snapshot_sha256(resolved_dir)
+        if input_snapshot_sha256 != fresh_input_sha:
+            return False, "input_snapshot_mismatch"
+        ok, reason = validate_lifecycle_write_permit(
+            permit,
+            slot=slot,
+            input_snapshot_sha256=fresh_input_sha,
+            batch_sha256=lifecycle_batch_sha256(batch),
+        )
+        if not ok:
+            return False, reason
+        commit_input_sha = lifecycle_input_snapshot_sha256(resolved_dir)
+        if commit_input_sha != fresh_input_sha:
+            return False, "input_snapshot_mismatch"
+        if not _append_jsonl_atomic_locked(
+            resolved_dir / LIFECYCLE_EVENTS_FILENAME, batch
+        ):
+            logger.warning("[lifecycle] 閘控寫入失敗（事件未落地，零寫入）")
+            return False, "append_failed"
+        logger.info(
+            "[lifecycle] 憑單槽許可整批寫入 %d 筆（slot=%s）", len(batch), slot
+        )
+        return True, "appended"
+
+
 __all__ = [
     "DEFAULT_ELEVATE_MIN_EVIDENCE",
     "ELEVATION_DIR_NAME",
+    "LIFECYCLE_WRITE_PERMIT_DIR_ENV",
     "ElevationInput",
     "ElevationNode",
     "ElevationObserver",
+    "append_lifecycle_batch_gated",
     "elevate_matured_patterns",
     "evaluate_lifecycle_all",
+    "generate_lifecycle_candidates",
     "inner_life_event_to_input",
+    "lifecycle_batch_sha256",
+    "lifecycle_input_snapshot_sha256",
+    "lifecycle_permit_dir",
+    "lifecycle_permit_path",
+    "load_lifecycle_write_permit",
     "v1_memory_to_input",
     "sage_fact_to_input",
     "run_elevation",
+    "validate_lifecycle_write_permit",
 ]

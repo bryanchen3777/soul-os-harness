@@ -308,10 +308,17 @@ SUBPROCESS_ALLOWLIST: Dict[Tuple[str, int], str] = {
         "import did NOT touch (no emotion/run_server import, no SQLite, no files, no "
         "sockets, no event loop). Read-only w.r.t. the repo; never imports run_server "
         "in-process and never binds a port (180s timeout)",
+    # B-LC-NIGHT-WRITE-GATE-1 t25b（單一批核新增）：冷啟動子行程跑 CLI 本體，
+    # TEMP/TMPDIR/TMP 毒化指向生產相鄰 evil 目錄，證明 mkdtemp 前硬拒（exit 2）
+    # 且零寫入（report 不得落地、stderr 點名 TEMP）；180s timeout；斷言的是拒絕本身。
+    ("tests/inner_life/test_lifecycle_write_gate.py", 2300):
+        "t25b coldstart: real child interpreter runs scripts/eval_lifecycle_cli.py "
+        "with poisoned TEMP/TMPDIR/TMP to prove mkdtemp hard-refuses (exit 2) before "
+        "mkdir with zero writes (report absent, stderr names TEMP; 180s timeout)",
 }
 
 #: R5 lock: the spawn allowlist may not grow (or shrink) without a deliberate edit.
-EXPECTED_SUBPROCESS_ALLOWLIST_SIZE = 22
+EXPECTED_SUBPROCESS_ALLOWLIST_SIZE = 23
 
 
 # ───────────────────────────────────────────────────────────
