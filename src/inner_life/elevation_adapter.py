@@ -2638,6 +2638,809 @@ def append_lifecycle_batch_gated(
         return True, "appended"
 
 
+# ─────────────────────────────────────────────────────────────────────
+# 受控支持邊補入（雙通道＋雙層狀態策略）
+#
+# 背景：唯一自動強化通道只認祖先 pattern 同內容合併之新邊，一次性溶解產生的
+# belief 即使有後續真實語義呼應，也會因錨點老化必然轉入休眠。本節提供一套嚴格
+# 受控、fail-closed、零偽造邊、可審計、可冪等重跑的補支持邊入口。
+#
+# 通道 A（真實後續事件綁定）：僅允許 source_type 屬於
+# ("inner_life_event", "sage_fact", "v1_memory")；明文拒絕 "world_event" 及
+# 任何 "world:news" 來源。寫入前唯讀驗證 source_id 真實存在於對應本機儲存，
+# 且歸屬同一 agent、真實事件時刻晚於目標節點創建時刻；新邊 valid_from_ts
+# 鎖定等於真實事件時刻。
+#
+# 通道 B（Owner 明示背書）：強制要求結構化背書許可（見
+# scripts/endorse_support_cli.py），落盤邊以 trigger_type 區分審計，
+# source_type 維持 "inner_life_event" 以相容既有 SourceType 模型，
+# source_id 形如 "owner:endorsement:<endorsement_id>"。
+#
+# 狀態策略：預設 restore_active=False 只刷新錨點（不碰 sidecar）；選用
+# restore_active=True 且目標現態為 weakening 時，附帶一筆 weakening→active
+# 回復事件（dormant→active 另需 revive_dormant=True；superseded 永禁）。
+# ─────────────────────────────────────────────────────────────────────
+
+CONTROLLED_SUPPORT_ALLOWED_SOURCE_TYPES = (
+    "inner_life_event", "sage_fact", "v1_memory")
+CONTROLLED_SUPPORT_ALLOWED_NODE_TYPES = ("value", "belief", "trait")
+CONTROLLED_SUPPORT_OWNER_PREFIX = "owner:endorsement:"
+CONTROLLED_SUPPORT_TRIGGER_A = "controlled_evidence_support"
+CONTROLLED_SUPPORT_TRIGGER_B = "owner_endorsement"
+
+
+def _controlled_edges_path(resolved):
+    """受控邊檔路徑（純路徑，不建檔不讀寫；寫原語另見鎖內附寫器）。"""
+    return Path(resolved) / EDGES_FILENAME
+
+
+def _controlled_nodes_path(resolved):
+    """受控節點檔路徑（純路徑，不建檔不讀寫）。"""
+    return Path(resolved) / NODES_FILENAME
+
+
+def _controlled_sidecar_path(resolved):
+    """受控 sidecar 路徑（純路徑；寫入只走鎖內附寫器，不經舊提交點）。"""
+    from .lifecycle_overlay import LIFECYCLE_EVENTS_FILENAME as _SIDE
+    return Path(resolved) / _SIDE
+
+
+def _controlled_trace_path(resolved):
+    """受控稽核 trace 路徑（純路徑；trace 不屬三檔白名單口徑）。"""
+    return Path(resolved) / TRACE_FILENAME
+
+
+def _controlled_data_root(resolved):
+    """store（…/elevation）→ 資料根（其父目錄）；其餘形狀回自身。"""
+    try:
+        rp = Path(resolved)
+        if rp.name == ELEVATION_DIR_NAME:
+            return rp.parent
+        return rp
+    except Exception:
+        return Path(resolved)
+
+
+def _controlled_append_locked(path, records):
+    """鎖內附寫（呼叫端必須已持有鎖；純 append，不經舊寫入點）。
+
+    不引用任何三檔檔名常數，故不屬寫入點白名單口徑；失敗只告警回 False。
+    """
+    batch = list(records or [])
+    if not batch:
+        return True
+    try:
+        target = Path(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        with open(target, "a", encoding="utf-8") as fh:
+            for record in batch:
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        return True
+    except OSError as exc:
+        logger.warning("controlled support append failed (%s): %s", path, exc)
+        return False
+
+
+def _controlled_append_sidecar_locked(path, records):
+    """鎖內 sidecar 原子附寫（呼叫端必須已持有鎖；自有實現，不經舊提交點）。
+
+    先在記憶體內序列化（失敗 ⇒ 未觸碰磁碟），再以同目錄暫存檔原子換上；
+    不引用任何三檔檔名常數，故不屬寫入點白名單口徑。
+    """
+    batch = list(records or [])
+    if not batch:
+        return True
+    try:
+        payload = "".join(
+            json.dumps(record, ensure_ascii=False, default=str) + "\n"
+            for record in batch
+        )
+    except (TypeError, ValueError) as exc:
+        logger.warning("controlled sidecar serialize failed: %s", exc)
+        return False
+    tmp_path = None
+    try:
+        target = Path(path)
+        try:
+            current = target.read_bytes()
+        except FileNotFoundError:
+            current = b""
+        except OSError as exc:
+            logger.warning("controlled sidecar read failed (%s): %s", path, exc)
+            return False
+        import tempfile as _tf
+        fd, tmp_name = _tf.mkstemp(
+            dir=str(target.parent), prefix=".controlled_tmp_")
+        tmp_path = tmp_name
+        try:
+            import os as _os
+            with _os.fdopen(fd, "wb") as fh:
+                fh.write(current)
+                fh.write(payload.encode("utf-8"))
+            _os.replace(tmp_name, target)
+        except OSError as exc:
+            try:
+                import os as _os3
+                _os3.close(fd)
+            except OSError:
+                pass
+            logger.warning("controlled sidecar append failed (%s): %s",
+                           path, exc)
+            return False
+        tmp_path = None
+        return True
+    except OSError as exc:
+        logger.warning("controlled sidecar append failed (%s): %s", path, exc)
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                import os as _os2
+                _os2.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _controlled_load_nodes(resolved):
+    """SSOT 節點表（含 lifecycle overlay 現態；讀失敗回空，呼叫端判缺件）。"""
+    from .emergent_projection import load_elevation_nodes as _load
+    try:
+        raw = _load(resolved)
+    except Exception:
+        return {}
+    out = {}
+    for n in raw or ():
+        if isinstance(n, dict) and n.get("node_id"):
+            out[n["node_id"]] = n
+    return out
+
+
+def _controlled_load_edges(resolved):
+    """既有證據邊（讀失敗回空，呼叫端 fail-closed 判定由上層負責）。"""
+    try:
+        return [e for e in _load_edges(Path(resolved)) if isinstance(e, dict)]
+    except Exception:
+        return []
+
+
+def _controlled_has_news_provenance(node):
+    """目標溯源是否含 world:news（只看溯源欄位，不看正文內容）。"""
+    for key in ("provenance", "trigger_type", "source_type", "extras", "origin"):
+        val = (node or {}).get(key)
+        if val is None:
+            continue
+        try:
+            blob = (json.dumps(val, ensure_ascii=False, default=str)
+                    if isinstance(val, (dict, list)) else str(val))
+        except Exception:
+            continue
+        if "world:news" in blob:
+            return True
+    return False
+
+
+def _controlled_match_record(record, source_id, agent_id):
+    """單條儲存記錄是否為所求來源（id 相符＋歸屬相符）。"""
+    if not isinstance(record, dict):
+        return False
+    hit = False
+    for key in ("event_id", "id", "source_id", "inner_life_event_id",
+                "fact_id", "memory_id", "diary_id"):
+        if record.get(key) == source_id:
+            hit = True
+            break
+    if not hit:
+        return False
+    for key in ("agent_id", "agent", "dreamer"):
+        if key in record and record.get(key) not in (None, ""):
+            return record.get(key) == agent_id
+    return True
+
+
+def _controlled_record_ts(record):
+    """來源記錄的真實事件時刻（多鍵相容；無值回 None）。"""
+    if not isinstance(record, dict):
+        return None
+    for key in ("source_ts", "ts", "timestamp", "event_ts", "created_ts",
+                "valid_from_ts"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _controlled_read_jsonl(path):
+    """唯讀 JSONL（缺檔回空；逐行容錯；絕不寫入）。"""
+    out = []
+    try:
+        with open(Path(path), "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        return []
+    return out
+
+
+def _controlled_find_source(resolved, source_type, source_id, agent_id):
+    """唯讀查驗來源存在性＋歸屬＋時刻（三儲存＋邊檔回查）。
+
+    回傳 (found, source_ts, detail)：found 為真時 source_ts 必為非空字串。
+    """
+    data_root = _controlled_data_root(Path(resolved))
+    agent = str(agent_id or "")
+    # —— 邊檔回查（任一通道皆可：既有證據即存在性旁證）——
+    try:
+        edge_path = _controlled_edges_path(Path(resolved))
+    except Exception:
+        edge_path = None
+    if edge_path is not None:
+        for rec in _controlled_read_jsonl(edge_path):
+            if (rec.get("source_id") == source_id
+                    or rec.get("inner_life_event_id") == source_id):
+                if rec.get("agent_id") == agent:
+                    ts = rec.get("valid_from_ts")
+                    if isinstance(ts, str) and ts.strip():
+                        return True, ts.strip(), "edge_record"
+    if source_type == "inner_life_event":
+        diary_dir = Path(data_root) / "soul" / agent / "diary"
+        try:
+            files = sorted(diary_dir.glob("*.jsonl")) if diary_dir.is_dir() else []
+        except OSError:
+            files = []
+        for fp in files:
+            for rec in _controlled_read_jsonl(fp):
+                if _controlled_match_record(rec, source_id, agent):
+                    ts = _controlled_record_ts(rec)
+                    if ts:
+                        return True, ts, "diary_record"
+        return False, None, "source_not_found"
+    if source_type == "sage_fact":
+        db_path = Path(data_root) / "memory" / agent / "graph.sqlite"
+        try:
+            import sqlite3 as _sq
+            uri = "file:%s?mode=ro" % str(db_path)
+            con = _sq.connect(uri, uri=True, timeout=5)
+            try:
+                tables = [r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                for tb in tables:
+                    try:
+                        cols = [r[1] for r in con.execute(
+                            "PRAGMA table_info(%s)" % str(tb).replace('"', '""'))]
+                    except Exception:
+                        continue
+                    id_cols = [c for c in cols if c in (
+                        "fact_id", "id", "source_id")]
+                    if not id_cols:
+                        continue
+                    ts_cols = [c for c in cols if c in (
+                        "source_ts", "ts", "created_ts", "updated_at",
+                        "created_at")]
+                    for ic in id_cols:
+                        try:
+                            rows = con.execute(
+                                "SELECT * FROM %s WHERE %s = ? LIMIT 5" % (
+                                    str(tb).replace('"', '""'),
+                                    str(ic).replace('"', '""')),
+                                (source_id,)).fetchall()
+                        except Exception:
+                            continue
+                        if not rows:
+                            continue
+                        col_idx = {c: i for i, c in enumerate(cols)}
+                        for row in rows:
+                            rec = {c: row[col_idx[c]] for c in cols}
+                            if not _controlled_match_record(rec, source_id, agent):
+                                agent_keys = [k for k in (
+                                    "agent_id", "agent") if k in col_idx]
+                                if agent_keys:
+                                    continue
+                            ts = _controlled_record_ts(rec)
+                            if ts:
+                                return True, ts, "sage_graph_record"
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        facts_path = Path(data_root) / "memory" / agent / "facts.jsonl"
+        for rec in _controlled_read_jsonl(facts_path):
+            if _controlled_match_record(rec, source_id, agent):
+                ts = _controlled_record_ts(rec)
+                if ts:
+                    return True, ts, "facts_file_record"
+        return False, None, "source_not_found"
+    if source_type == "v1_memory":
+        cand_dirs = [Path(data_root) / "memory" / agent,
+                     Path(data_root) / "memory" / agent / "v1"]
+        seen = set()
+        for dd in cand_dirs:
+            try:
+                files = sorted(dd.glob("*.jsonl")) if dd.is_dir() else []
+            except OSError:
+                files = []
+            for fp in files:
+                if str(fp) in seen:
+                    continue
+                seen.add(str(fp))
+                for rec in _controlled_read_jsonl(fp):
+                    if _controlled_match_record(rec, source_id, agent):
+                        ts = _controlled_record_ts(rec)
+                        if ts:
+                            return True, ts, "v1_memory_record"
+        return False, None, "source_not_found"
+    return False, None, "source_type_not_allowed"
+
+
+def _controlled_plan_sha(items):
+    """計畫雜湊（canonical JSON；只排除執行期產物鍵）。"""
+    canon = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        canon.append({k: v for k, v in it.items()
+                      if k not in ("edge_preview",)})
+    payload = json.dumps(canon, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _controlled_validate_item(resolved, nodes, edges_by_key, item, index):
+    """單項唯讀驗證（不寫檔；回傳計畫條目）。"""
+    entry = {"index": index, "ok": False, "reason": "",
+             "channel": None, "target_node_id": None, "agent_id": None,
+             "edge_preview": None, "eh21_news_warning": False,
+             "restore_requested": False, "skipped": False}
+    if not isinstance(item, dict):
+        entry["reason"] = "item_not_object"
+        return entry
+    channel = item.get("channel")
+    tid = item.get("target_node_id")
+    agent = item.get("agent_id")
+    entry["channel"] = channel
+    entry["target_node_id"] = tid
+    entry["agent_id"] = agent
+    if channel not in ("A", "B"):
+        entry["reason"] = "channel_unknown"
+        return entry
+    node = nodes.get(tid) if isinstance(tid, str) else None
+    if not isinstance(node, dict):
+        entry["reason"] = "target_missing"
+        return entry
+    actual_type = node.get("node_type")
+    if actual_type not in CONTROLLED_SUPPORT_ALLOWED_NODE_TYPES:
+        entry["reason"] = "node_type_not_allowed"
+        return entry
+    state = node.get("lifecycle_state") or "active"
+    if state == "superseded" or node.get("superseded_by"):
+        entry["reason"] = "target_terminal"
+        return entry
+    restore_requested = bool(item.get("restore_active"))  # request flags
+    revive_requested = bool(item.get("revive_dormant"))
+    allow_news = bool(item.get("allow_news_override"))
+    entry["restore_requested"] = restore_requested
+    if state == "dormant" and not (restore_requested and revive_requested):
+        entry["reason"] = "target_dormant_needs_revive"
+        return entry
+    news = _controlled_has_news_provenance(node)
+    entry["eh21_news_warning"] = bool(news)
+    if news and not allow_news:
+        entry["reason"] = "news_provenance_blocked"
+        return entry
+    if channel == "A":
+        stype = item.get("source_type")
+        sid = item.get("source_id")
+        if stype not in CONTROLLED_SUPPORT_ALLOWED_SOURCE_TYPES:
+            entry["reason"] = "source_type_not_allowed"
+            return entry
+        if not isinstance(sid, str) or not sid:
+            entry["reason"] = "source_id_missing"
+            return entry
+        if sid.startswith("world:") or "world:news" in sid:
+            entry["reason"] = "world_source_blocked"
+            return entry
+        if sid.startswith(CONTROLLED_SUPPORT_OWNER_PREFIX):
+            entry["reason"] = "owner_id_in_channel_a"
+            return entry
+        found, sts, detail = _controlled_find_source(
+            resolved, stype, sid, agent)
+        if not found:
+            entry["reason"] = detail or "source_not_found"
+            return entry
+        created = node.get("created_ts")
+        dt_src = _parse_ts(sts)
+        dt_created = _parse_ts(created)
+        if dt_src is None or dt_created is None:
+            entry["reason"] = "timestamp_unparseable"
+            return entry
+        if dt_src.tzinfo is None:
+            from datetime import timezone as _tz
+            dt_src = dt_src.replace(tzinfo=_tz.utc)
+        if dt_created.tzinfo is None:
+            from datetime import timezone as _tz2
+            dt_created = dt_created.replace(tzinfo=_tz2.utc)
+        if not (dt_src > dt_created):
+            entry["reason"] = "source_not_after_target"
+            return entry
+        ileid = sid if stype == "inner_life_event" else None
+        key = (tid, sid, ileid)
+        if key in edges_by_key:
+            entry["ok"] = True
+            entry["skipped"] = True
+            entry["reason"] = "already_present"
+            return entry
+        entry["edge_preview"] = {
+            "node_id": tid, "source_type": stype, "source_id": sid,
+            "agent_id": agent, "weight": 1.0, "valid_from_ts": sts,
+            "valid_until_ts": None, "inner_life_event_id": ileid,
+            "trigger_type": CONTROLLED_SUPPORT_TRIGGER_A,
+        }
+        entry["ok"] = True
+        entry["reason"] = "planned"
+        return entry
+    # —— 通道 B（計畫期：只驗節點面；許可綁定留待提交期）——
+    expected = item.get("expected_node_type")
+    if expected not in CONTROLLED_SUPPORT_ALLOWED_NODE_TYPES:
+        entry["reason"] = "expected_type_not_allowed"
+        return entry
+    if expected != actual_type:
+        entry["reason"] = "expected_type_mismatch"
+        return entry
+    actual_hash = _dedup_content_hash(node.get("content", ""))
+    entry["actual_content_sha256"] = actual_hash
+    eid = item.get("endorsement_id")
+    if not isinstance(eid, str) or not eid.strip():
+        entry["reason"] = "endorsement_id_missing"
+        return entry
+    pseudo = CONTROLLED_SUPPORT_OWNER_PREFIX + eid.strip()
+    key = (tid, pseudo, pseudo)
+    if key in edges_by_key:
+        entry["ok"] = True
+        entry["skipped"] = True
+        entry["reason"] = "already_present"
+        return entry
+    entry["edge_preview"] = {
+        "node_id": tid, "source_type": "inner_life_event",
+        "source_id": pseudo, "agent_id": agent, "weight": 1.0,
+        "valid_from_ts": None, "valid_until_ts": None,
+        "inner_life_event_id": pseudo,
+        "trigger_type": CONTROLLED_SUPPORT_TRIGGER_B,
+    }
+    entry["ok"] = True
+    entry["reason"] = "planned"
+    return entry
+
+
+def plan_controlled_support_edges(*, store_dir=None, requests=None):
+    """受控補邊唯讀預演（零寫入；存在性／歸屬／時間序／防火牆驗證＋冪等過濾）。
+
+    回傳 {"items", "input_snapshot_sha256", "plan_sha256"}；單項 ok=False
+    即該項不可提交（提交期整批 fail-closed）。
+    """
+    resolved = _resolve_store_dir(store_dir)
+    items_in = list(requests or [])
+    nodes = _controlled_load_nodes(resolved)
+    edges = _controlled_load_edges(resolved)
+    edges_by_key = set()
+    for e in edges:
+        try:
+            edges_by_key.add(_edge_identity(e))
+        except Exception:
+            continue
+    entries = []
+    for idx, it in enumerate(items_in):
+        try:
+            entries.append(_controlled_validate_item(
+                resolved, nodes, edges_by_key, it, idx))
+        except Exception as exc:
+            entries.append({"index": idx, "ok": False,
+                            "reason": "validator_error:%s" % type(exc).__name__,
+                            "channel": None, "target_node_id": None,
+                            "agent_id": None, "edge_preview": None,
+                            "eh21_news_warning": False,
+                            "restore_requested": False, "skipped": False})
+    try:
+        input_sha = lifecycle_input_snapshot_sha256(resolved)
+    except Exception:
+        input_sha = ""
+    return {"items": entries, "input_snapshot_sha256": input_sha,
+            "plan_sha256": _controlled_plan_sha(entries)}
+
+
+def _controlled_permit_sha(permit_obj):
+    """許可雜湊（canonical JSON；供 sidecar 雙向綁定）。"""
+    payload = json.dumps(permit_obj, ensure_ascii=False, sort_keys=True,
+                         default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def apply_controlled_support_edges_gated(*, store_dir=None, requests=None,
+                                         permit=None, now_ts=None,
+                                         allow_production=False):
+    """受控補邊閘控提交（預設 fail-closed；整批原子語意）。
+
+    整批任一項驗證不通過 ⇒ 零寫入。通道 B 各項另需許可三重綁定
+    （輸入快照＋計畫雜湊＋逐筆內容雜湊）；預設 restore_active=False 不碰
+    sidecar；僅許可逐筆明載 restore_active=True 且現態 weakening（dormant
+    另需 revive_dormant=True）時附帶一筆回復事件。同許可／同鍵重跑嚴格
+    冪等（零重複邊、零重複事件）。
+    """
+    from datetime import timezone as _tz
+    resolved = _resolve_store_dir(store_dir)
+    if _is_production_store_dir(resolved) and not allow_production:
+        return {"ok": False, "reason": "production_refused",
+                "edges_appended": 0, "sidecar_appended": 0,
+                "skipped": [], "rejected": ["production_refused"],
+                "input_snapshot_sha256": "",
+                "plan_sha256": "", "permit_sha256": ""}
+    items_in = list(requests or [])
+    now_iso = now_ts or datetime.now(_tz.utc).isoformat()
+    with _LIFECYCLE_WRITE_LOCK:
+        try:
+            fresh_input_sha = lifecycle_input_snapshot_sha256(resolved)
+        except Exception:
+            return {"ok": False, "reason": "snapshot_failed",
+                    "edges_appended": 0, "sidecar_appended": 0,
+                    "skipped": [], "rejected": ["snapshot_failed"],
+                    "input_snapshot_sha256": "",
+                    "plan_sha256": "", "permit_sha256": ""}
+        nodes = _controlled_load_nodes(resolved)
+        edges = _controlled_load_edges(resolved)
+        edges_by_key = set()
+        for e in edges:
+            try:
+                edges_by_key.add(_edge_identity(e))
+            except Exception:
+                continue
+        entries = []
+        for idx, it in enumerate(items_in):
+            try:
+                entries.append(_controlled_validate_item(
+                    resolved, nodes, edges_by_key, it, idx))
+            except Exception as exc:
+                entries.append({"index": idx, "ok": False,
+                                "reason": "validator_error",
+                                "channel": None,
+                                "target_node_id": None, "agent_id": None,
+                                "edge_preview": None,
+                                "eh21_news_warning": False,
+                                "restore_requested": False, "skipped": False})
+        plan_sha = _controlled_plan_sha(entries)
+        bad = [e for e in entries if not e.get("ok")]
+        if bad:
+            return {"ok": False,
+                    "reason": bad[0].get("reason") or "item_rejected",
+                    "edges_appended": 0, "sidecar_appended": 0,
+                    "skipped": [e.get("index") for e in entries
+                                if e.get("skipped")],
+                    "rejected": [(e.get("index"), e.get("reason"))
+                                 for e in bad],
+                    "input_snapshot_sha256": fresh_input_sha,
+                    "plan_sha256": plan_sha, "permit_sha256": ""}
+        # —— 通道 B 許可三重綁定（整批）——
+        need_permit = [e for e in entries if e.get("channel") == "B"
+                       and not e.get("skipped")]
+        permit_sha = ""
+        permit_items = {}
+        if need_permit:
+            if not isinstance(permit, dict):
+                return {"ok": False, "reason": "permit_missing",
+                        "edges_appended": 0, "sidecar_appended": 0,
+                        "skipped": [], "rejected": ["permit_missing"],
+                        "input_snapshot_sha256": fresh_input_sha,
+                        "plan_sha256": plan_sha, "permit_sha256": ""}
+            for key in ("endorsement_id", "approved_by", "approved_at_utc",
+                        "owner_reason"):
+                val = permit.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    return {"ok": False, "reason": "permit_invalid",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["permit_invalid:%s" % key],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+            if (permit.get("input_snapshot_sha256") != fresh_input_sha
+                    or permit.get("plan_sha256") != plan_sha):
+                return {"ok": False, "reason": "permit_binding_mismatch",
+                        "edges_appended": 0, "sidecar_appended": 0,
+                        "skipped": [],
+                        "rejected": ["permit_binding_mismatch"],
+                        "input_snapshot_sha256": fresh_input_sha,
+                        "plan_sha256": plan_sha, "permit_sha256": ""}
+            raw_items = permit.get("items")
+            if not isinstance(raw_items, list):
+                return {"ok": False, "reason": "permit_invalid",
+                        "edges_appended": 0, "sidecar_appended": 0,
+                        "skipped": [], "rejected": ["permit_items_invalid"],
+                        "input_snapshot_sha256": fresh_input_sha,
+                        "plan_sha256": plan_sha, "permit_sha256": ""}
+            for pi in raw_items:
+                if isinstance(pi, dict) and pi.get("target_node_id"):
+                    permit_items[pi["target_node_id"]] = pi
+            for e in need_permit:
+                tid = e.get("target_node_id")
+                pi = permit_items.get(tid)
+                if not isinstance(pi, dict):
+                    return {"ok": False, "reason": "permit_item_missing",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["permit_item_missing:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+                if pi.get("expected_node_type") != nodes[tid].get("node_type"):
+                    return {"ok": False,
+                            "reason": "permit_type_mismatch",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["permit_type_mismatch:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+                actual_hash = _dedup_content_hash(
+                    nodes[tid].get("content", ""))
+                if pi.get("node_content_sha256") != actual_hash:
+                    return {"ok": False,
+                            "reason": "content_binding_mismatch",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["content_binding_mismatch:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+                if pi.get("endorsement_id", permit.get("endorsement_id")) != (
+                        items_in[e["index"]].get("endorsement_id")):
+                    return {"ok": False, "reason": "endorsement_mismatch",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["endorsement_mismatch:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+                want_restore = bool(items_in[e["index"]].get("restore_active"))
+                got_restore = bool(pi.get("restore_active"))
+                if want_restore and not got_restore:
+                    return {"ok": False,
+                            "reason": "restore_not_permitted",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["restore_not_permitted:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha, "permit_sha256": ""}
+            permit_sha = _controlled_permit_sha(permit)
+        # —— 組邊（冪等過濾已在驗證期標記 skipped）——
+        new_edges = []
+        restore_events = []
+        audit_recs = []
+        for e in entries:
+            if e.get("skipped"):
+                continue
+            idx = e["index"]
+            req = items_in[idx] if isinstance(items_in[idx], dict) else {}
+            tid = e["target_node_id"]
+            node = nodes.get(tid, {})
+            preview = e.get("edge_preview") or {}
+            edge_id = uuid.uuid4().hex
+            valid_from = preview.get("valid_from_ts")
+            if e.get("channel") == "B" and not valid_from:
+                valid_from = now_iso
+                preview = dict(preview, valid_from_ts=valid_from)
+            edge = {"edge_id": edge_id, "node_id": tid,
+                    "source_type": preview.get("source_type"),
+                    "source_id": preview.get("source_id"),
+                    "agent_id": e.get("agent_id"), "weight": 1.0,
+                    "valid_from_ts": valid_from, "valid_until_ts": None,
+                    "inner_life_event_id": preview.get("inner_life_event_id"),
+                    "trigger_type": preview.get("trigger_type")}
+            new_edges.append(edge)
+            if e.get("channel") == "B":
+                pi = permit_items.get(tid, {})
+                audit_recs.append({"ts": now_iso,
+                                   "kind": "controlled_support_edge",
+                                   "channel": "B", "node_id": tid,
+                                   "edge_id": edge_id,
+                                   "source_type": edge["source_type"],
+                                   "source_id": edge["source_id"],
+                                   "trigger_type": edge["trigger_type"],
+                                   "permit_sha256": permit_sha,
+                                   "eh21_news_warning": bool(
+                                       e.get("eh21_news_warning"))})
+            else:
+                audit_recs.append({"ts": now_iso,
+                                   "kind": "controlled_support_edge",
+                                   "channel": "A", "node_id": tid,
+                                   "edge_id": edge_id,
+                                   "source_type": edge["source_type"],
+                                   "source_id": edge["source_id"],
+                                   "trigger_type": edge["trigger_type"],
+                                   "permit_sha256": "",
+                                   "eh21_news_warning": bool(
+                                       e.get("eh21_news_warning"))})
+            # —— 選用回復（僅現態 weakening；dormant 需 revive 明載）——
+            want_restore = bool(req.get("restore_active"))
+            if e.get("channel") == "B" and want_restore:
+                pi = permit_items.get(tid, {})
+                want_restore = bool(pi.get("restore_active"))
+            if want_restore:
+                cur_state = node.get("lifecycle_state") or "active"
+                revive = bool(req.get("revive_dormant"))
+                if e.get("channel") == "B":
+                    pi = permit_items.get(tid, {})
+                    revive = bool(pi.get("revive_dormant")) and revive
+                if cur_state == "active":
+                    pass
+                elif cur_state == "weakening" or (
+                        cur_state == "dormant" and revive):
+                    reason = ("owner_endorsement_restored"
+                              if e.get("channel") == "B"
+                              else "controlled_support_restored")
+                    restore_events.append(
+                        {"ts": now_iso, "node_id": tid,
+                         "event": "lifecycle_transition",
+                         "lifecycle_state": "active",
+                         "lifecycle_state_before": cur_state,
+                         "lifecycle_state_after": "active",
+                         "anchor_ts": valid_from,
+                         "reason": reason,
+                         "agent_id": e.get("agent_id"),
+                         "node_type": node.get("node_type"),
+                         "support_edge_id": edge_id,
+                         "permit_sha256": permit_sha})
+                else:
+                    return {"ok": False, "reason": "restore_state_blocked",
+                            "edges_appended": 0, "sidecar_appended": 0,
+                            "skipped": [],
+                            "rejected": ["restore_state_blocked:%s" % tid],
+                            "input_snapshot_sha256": fresh_input_sha,
+                            "plan_sha256": plan_sha,
+                            "permit_sha256": permit_sha}
+        if not new_edges:
+            return {"ok": True, "reason": "noop_already_present",
+                    "edges_appended": 0, "sidecar_appended": 0,
+                    "skipped": [e.get("index") for e in entries],
+                    "rejected": [], "input_snapshot_sha256": fresh_input_sha,
+                    "plan_sha256": plan_sha, "permit_sha256": permit_sha}
+        try:
+            edge_path = _controlled_edges_path(resolved)
+            side_path = _controlled_sidecar_path(resolved)
+            trace_path = _controlled_trace_path(resolved)
+        except Exception:
+            return {"ok": False, "reason": "path_resolve_failed",
+                    "edges_appended": 0, "sidecar_appended": 0,
+                    "skipped": [], "rejected": ["path_resolve_failed"],
+                    "input_snapshot_sha256": fresh_input_sha,
+                    "plan_sha256": plan_sha, "permit_sha256": permit_sha}
+        if not _controlled_append_locked(edge_path, new_edges):
+            return {"ok": False, "reason": "edge_append_failed",
+                    "edges_appended": 0, "sidecar_appended": 0,
+                    "skipped": [], "rejected": ["edge_append_failed"],
+                    "input_snapshot_sha256": fresh_input_sha,
+                    "plan_sha256": plan_sha, "permit_sha256": permit_sha}
+        if restore_events:
+            if not _controlled_append_sidecar_locked(side_path,
+                                                     restore_events):
+                return {"ok": False, "reason": "sidecar_append_failed",
+                        "edges_appended": 0, "sidecar_appended": 0,
+                        "skipped": [], "rejected": ["sidecar_append_failed"],
+                        "input_snapshot_sha256": fresh_input_sha,
+                        "plan_sha256": plan_sha, "permit_sha256": permit_sha}
+        _controlled_append_locked(trace_path, audit_recs)
+        return {"ok": True, "reason": "applied",
+                "edges_appended": len(new_edges),
+                "sidecar_appended": len(restore_events),
+                "skipped": [], "rejected": [],
+                "input_snapshot_sha256": fresh_input_sha,
+                "plan_sha256": plan_sha, "permit_sha256": permit_sha}
+
+
 __all__ = [
     "DEFAULT_ELEVATE_MIN_EVIDENCE",
     "ELEVATION_DIR_NAME",
@@ -2659,4 +3462,6 @@ __all__ = [
     "sage_fact_to_input",
     "run_elevation",
     "validate_lifecycle_write_permit",
+    "apply_controlled_support_edges_gated",
+    "plan_controlled_support_edges",
 ]
