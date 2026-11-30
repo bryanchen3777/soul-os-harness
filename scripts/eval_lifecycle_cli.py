@@ -1392,27 +1392,19 @@ def is_proven_pattern_dormancy(event, source_lifecycle_nodes, elevation_edges,
 def _is_ledger_value_dormancy(event, cohorts=None, source_lifecycle_nodes=None,
                               elevation_edges=None, evaluation_time=None,
                               sibling_count=1) -> bool:
-    """某一筆 dormant 轉變是否屬「台帳核准的 value 休眠」（預期退役的後續）。
+    """某一筆 dormant 轉變是否屬「台帳核准的休眠」（預期退役的自然後續）。
 
-    🔴 窄扣除（LIFECYCLE-CLI-VALUE-DORMANCY-LEDGER-1）：已核准台帳內 Legacy
-    Value 的 `weakening → dormant` 是**預期代謝的自然後續**，不是破線。
-    全部條件**全中**才扣除（缺一 ⇒ False ⇒ 仍計 bad_target ⇒ FAIL）：
-      1. `node_type` 嚴格 `"value"` 且目標狀態嚴格 dormant
-        （`lifecycle_state == "dormant"`；`superseded` 永不扣）；
-      2. `node_id` 落在台帳核准清單（`approved_retirement_ids()`，既有取值）內；
-      3. 前置狀態嚴格 weakening（事件自帶 `lifecycle_state_before` 若有值則須
-         為 weakening；且來源 overlay 同節點須有 value／weakening 命中 ——
-         跳躍式 active→dormant 不扣；assess 沒有 sidecar 歷史參數，
-         來源 overlay 即 before 快照，此處即以它為準）；
-      4. `reason == "no_new_support_evidence"`（偽造／重複事件不扣；
-         同批同 id 出現多次 ⇒ `sibling_count != 1` ⇒ 不扣）；
-      5. 重算年齡 `>=` 既有 dormant 門檻（錨點經既有
-         `_support_anchor_by_node` 由原始邊檔重算，無有效邊則採來源
-         `created_ts + 既有 grace`；門檻動態讀既有 `soul_elevation.prior`，
-         判準層不自備任何數值）。
+    型別中立（LIFECYCLE-CLI-LEDGER-DORMANCY-TYPE-NEUTRAL-1）：與
+    `is_expected_metabolism` 同源 —— 比對**台帳記載的型別**
+    （`_recorded_node_type`，未記載 ⇒ `"value"`），不再硬寫 `"value"`。
+    僅放行已核准且型別**精確相符**的 `weakening → dormant`：
+      - 台帳記載 `"value"`／`"belief"`／`"trait"` ⇒ 對應型別可扣；
+      - `"essence"`（永不衰老）、`"pattern"`（走獨立 RULE-2）、未列舉型別
+        ⇒ 一律不扣（fail-closed）。
+    其餘全條件（台帳內、前 weak、reason、單例、年齡門檻）一字不動。
 
-    🔴 RULE-2（`_prove_pattern_dormancy`）一字不動：本函式只處理 value，
-    pattern 一律回 False（兩條路徑互不相交）。
+    RULE-2（`_prove_pattern_dormancy`）一字不動：本函式只處理台帳已核准
+    靈魂型的休眠退出；pattern 一律回 False，兩條路徑互不相交。
     """
     try:
         if not isinstance(event, dict):
@@ -1420,13 +1412,17 @@ def _is_ledger_value_dormancy(event, cohorts=None, source_lifecycle_nodes=None,
         nid = event.get("node_id")
         if not nid:
             return False
-        if event.get("node_type") != "value":
+        if nid not in approved_retirement_ids(cohorts):
+            return False
+        expected_type = _recorded_node_type(
+            nid, approved_node_types(cohorts))
+        if expected_type not in ("value", "belief", "trait"):
+            return False
+        if event.get("node_type") != expected_type:
             return False
         if event.get("lifecycle_state") != "dormant":
             return False
         if event.get("lifecycle_state_after", "dormant") != "dormant":
-            return False
-        if nid not in approved_retirement_ids(cohorts):
             return False
         before = event.get("lifecycle_state_before")
         if before is not None and before != "weakening":
@@ -1437,7 +1433,7 @@ def _is_ledger_value_dormancy(event, cohorts=None, source_lifecycle_nodes=None,
             return False
         weak_src = [n for n in matches
                     if n.get("lifecycle_state") == "weakening"
-                    and n.get("node_type") == "value"]
+                    and n.get("node_type") == expected_type]
         if not weak_src:
             return False
         if event.get("reason") != "no_new_support_evidence":

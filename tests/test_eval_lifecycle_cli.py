@@ -1335,6 +1335,232 @@ class TestThreeWayRetirementClassification(unittest.TestCase):
                          "pattern 轉變不屬於任何一類（正常演化）")
 
 
+class TestLedgerDormancyTypeNeutral(unittest.TestCase):
+    """台帳休眠豁免的型別中立（LIFECYCLE-CLI-LEDGER-DORMANCY-TYPE-NEUTRAL-1）。
+
+    與 `is_expected_metabolism` 同源：比對台帳記載型別（未記載 ⇒ `"value"`）；
+    僅 `"value"`／`"belief"`／`"trait"` 可扣；`"essence"`（永不衰老）、
+    `"pattern"`（走獨立 RULE-2）、未列舉型別一律不扣（fail-closed）。
+    全部合成（`SYNTH-*`／`2030-*`，零真實 ID／時間戳）。
+    放行測試一律 weak 0→0；否定測試一律 weak 0→1（四失敗家族：
+    靈魂結構誤傷／出現非 pattern／轉變含 dormant-superseded／弱化包裝計數）
+    ＋空扣除，合稱五條防線。
+    """
+
+    _C04 = SYN.SYNTHETIC_COHORTS[4]
+    _BELIEF_NIDS = sorted(n for n, t in _C04["types"].items() if t == "belief")
+    _TRAIT_NIDS = sorted(n for n, t in _C04["types"].items() if t == "trait")
+    BELIEF_NID = _BELIEF_NIDS[0]
+    TRAIT_NID = _TRAIT_NIDS[0]
+    BELIEF_CREATED = "2030-01-05T08:00:00+00:00"
+    BELIEF_CLOCK = SYN.SYNTHETIC_LEDGER_CLOCK
+    VALUE_NID = SYN.SYNTHETIC_BASELINE_IDS[0]
+    VALUE_CREATED = SYN.SYNTHETIC_CREATED_01
+    VALUE_CLOCK = "2030-02-09T02:00:00+00:00"
+
+    def _node(self, nid, ntype, created, state="weakening", content=None):
+        node = {"node_id": nid, "node_type": ntype, "agent_id": "agent_synth",
+                "created_ts": created, "last_support_ts": created,
+                "stability": 0.3, "lifecycle_state": state}
+        if content is not None:
+            node["content"] = content
+        return node
+
+    def _dorm(self, nid, ntype, created, clock, before="weakening",
+              state="dormant"):
+        ev = {"node_id": nid, "node_type": ntype, "lifecycle_state": state,
+              "reason": "no_new_support_evidence",
+              "ts": clock, "agent_id": "agent_synth"}
+        if before is not None:
+            ev["lifecycle_state_before"] = before
+        return ev
+
+    def _five_guards(self, result):
+        self.assertTrue(list(result), "必須 FAIL（有失敗項）")
+        self.assertEqual(list(result.ledger_value_dormancies), [],
+                         "不得扣除：%s" % (list(result.ledger_value_dormancies),))
+        for needle in ("靈魂結構誤傷", "出現非 pattern", "轉變目標含", "弱化包裝計數"):
+            self.assertTrue(any(needle in f for f in result),
+                            "缺失敗家族「%s」：%s" % (needle, list(result)))
+
+    def _assess(self, events, nodes, weak_before=0, weak_after=0, clock=None,
+               cohorts=None, expected=None):
+        return CLI.assess(
+            new_events=events, prompt_diffs=[], key_node="KEY",
+            weak_before=weak_before, weak_after=weak_after, graph_nodes=399,
+            expected_retirement=(CLI.approved_retirement_ids(cohorts=cohorts)
+                                  if expected is None else expected),
+            elevation_nodes=nodes, elevation_edges=[],
+            source_lifecycle_nodes=nodes,
+            evaluation_time=clock or self.BELIEF_CLOCK,
+            cohorts=cohorts)
+
+    def test_t1_recorded_belief_dormancy_is_deducted(self):
+        """T1：台帳明記 belief 的 weakening→dormant（滿 30 天）⇒ 全綠＋精確 carve-out。"""
+        nid, created, clock = self.BELIEF_NID, self.BELIEF_CREATED, self.BELIEF_CLOCK
+        src = self._node(nid, "belief", created, content="合成信念甲")
+        ev = self._dorm(nid, "belief", created, clock)
+        self.assertTrue(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], clock), "台帳 belief 滿 30 天必須直接判定 True")
+        result = self._assess([ev], [src], clock=clock)
+        self.assertEqual(list(result), [], "台帳 belief 休眠不得報任何失敗項：%s" % list(result))
+        self.assertEqual(list(result.ledger_value_dormancies), [nid])
+        self.assertEqual(
+            CLI.ledger_dormancy_projection_items([nid], [src], [src]),
+            {"agent_synth": ["- [belief] 合成信念甲"]})
+        self.assertEqual(CLI._ledger_dormancy_weak_credit([nid], [src]), 1)
+        header, stay = "本期浮現\n", "- [belief] 留下的信念\n"
+        before = header + stay + "- [belief] 我隐约觉得「合成信念甲」\n"
+        after = header + stay
+        self.assertTrue(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            {"before_weak": 1, "after_weak": 0}, 0, ["- [belief] 合成信念甲"],
+            before, after), "belief 休眠 carve-out 必須放行")
+
+    def test_t2_recorded_trait_dormancy_is_deducted(self):
+        """T2：台帳明記 trait 的 weakening→dormant（滿 30 天）⇒ 全綠。"""
+        nid, created, clock = self.TRAIT_NID, self.BELIEF_CREATED, self.BELIEF_CLOCK
+        src = self._node(nid, "trait", created, content="合成特質甲")
+        ev = self._dorm(nid, "trait", created, clock)
+        self.assertTrue(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], clock), "台帳 trait 滿 30 天必須直接判定 True")
+        result = self._assess([ev], [src], clock=clock)
+        self.assertEqual(list(result), [], "台帳 trait 休眠不得報任何失敗項：%s" % list(result))
+        self.assertEqual(list(result.ledger_value_dormancies), [nid])
+        self.assertEqual(
+            CLI.ledger_dormancy_projection_items([nid], [src], [src]),
+            {"agent_synth": ["- [trait] 合成特質甲"]})
+        header, stay = "本期浮現\n", "- [trait] 留下的特質\n"
+        before = header + stay + "- [trait] 我隐约觉得「合成特質甲」\n"
+        after = header + stay
+        self.assertTrue(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            {"before_weak": 1, "after_weak": 0}, 0, ["- [trait] 合成特質甲"],
+            before, after), "trait 休眠 carve-out 必須放行")
+
+    def test_t3_type_mismatch_is_a_break(self):
+        """T3：記載 value 卻來 belief（及反向）⇒ FAIL，五條防線全觸發。"""
+        src = self._node(self.VALUE_NID, "belief", self.VALUE_CREATED)
+        ev = self._dorm(self.VALUE_NID, "belief", self.VALUE_CREATED,
+                        self.VALUE_CLOCK)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], self.VALUE_CLOCK), "型別不符不得扣除")
+        self._five_guards(self._assess([ev], [src], weak_before=0, weak_after=1,
+                                       clock=self.VALUE_CLOCK))
+        nid, created, clock = self.BELIEF_NID, self.BELIEF_CREATED, self.BELIEF_CLOCK
+        src2 = self._node(nid, "value", created)
+        ev2 = self._dorm(nid, "value", created, clock)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev2, None, [src2], [], clock), "反向型別不符亦不得扣除")
+        self._five_guards(self._assess([ev2], [src2], weak_before=0,
+                                       weak_after=1, clock=clock))
+
+    def test_t4_unapproved_belief_is_a_break(self):
+        """T4：未入帳 belief 滿 30 天 weakening→dormant ⇒ FAIL（fail-closed 不放寬）。"""
+        nid = "SYNTH-UNAPPROVED-0001"
+        self.assertNotIn(nid, CLI.approved_retirement_ids())
+        created, clock = "2030-02-01T08:00:00+00:00", "2030-03-10T02:00:00+00:00"
+        src = self._node(nid, "belief", created)
+        ev = self._dorm(nid, "belief", created, clock)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], clock), "未入帳不得扣除")
+        self._five_guards(self._assess([ev], [src], weak_before=0, weak_after=1,
+                                       clock=clock))
+
+    def test_t5_never_exempt_shapes_all_fail(self):
+        """T5：superseded／跳級／未滿 30 天／同批重複／essence ⇒ 一律 FAIL。"""
+        nid, created = self.BELIEF_NID, self.BELIEF_CREATED
+        # (a) superseded 永不扣
+        src = self._node(nid, "belief", created)
+        ev = self._dorm(nid, "belief", created, self.BELIEF_CLOCK,
+                        state="superseded")
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], self.BELIEF_CLOCK))
+        r = self._assess([ev], [src], weak_before=0, weak_after=1,
+                         clock=self.BELIEF_CLOCK)
+        self.assertTrue(list(r), "superseded 必須 FAIL")
+        self.assertEqual(list(r.ledger_value_dormancies), [])
+        self.assertTrue(any("superseded" in f for f in r), list(r))
+        # (b) 跳級 active→dormant（來源非 weakening）
+        src_b = self._node(nid, "belief", created, state="active")
+        ev_b = self._dorm(nid, "belief", created, self.BELIEF_CLOCK, before=None)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev_b, None, [src_b], [], self.BELIEF_CLOCK))
+        r_b = self._assess([ev_b], [src_b], weak_before=0, weak_after=1,
+                           clock=self.BELIEF_CLOCK)
+        self.assertTrue(list(r_b), "跳級必須 FAIL")
+        self.assertEqual(list(r_b.ledger_value_dormancies), [])
+        # (c) 未滿 30 天
+        early = "2030-01-25T02:00:00+00:00"
+        ev_c = self._dorm(nid, "belief", created, early)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev_c, None, [src], [], early))
+        r_c = self._assess([ev_c], [src], weak_before=0, weak_after=1,
+                           clock=early)
+        self.assertTrue(list(r_c), "未滿門檻必須 FAIL")
+        self.assertEqual(list(r_c.ledger_value_dormancies), [])
+        # (d) 同批重複（sibling_count=2）
+        ev_d = self._dorm(nid, "belief", created, self.BELIEF_CLOCK)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev_d, None, [src], [], self.BELIEF_CLOCK, sibling_count=2))
+        r_d = self._assess([ev_d, dict(ev_d)], [src], weak_before=0,
+                           weak_after=1, clock=self.BELIEF_CLOCK)
+        self.assertTrue(list(r_d), "同批重複必須 FAIL")
+        self.assertEqual(list(r_d.ledger_value_dormancies), [])
+        # (e) essence 永不衰老（即使型別完全相符也必須 FAIL）
+        vnode = self._node(self.VALUE_NID, "essence", self.VALUE_CREATED)
+        vev = self._dorm(self.VALUE_NID, "essence", self.VALUE_CREATED,
+                         self.VALUE_CLOCK)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            vev, None, [vnode], [], self.VALUE_CLOCK))
+        r_e = self._assess([vev], [vnode], weak_before=0, weak_after=1,
+                           clock=self.VALUE_CLOCK)
+        self.assertTrue(list(r_e), "essence 必須 FAIL")
+        self.assertEqual(list(r_e.ledger_value_dormancies), [])
+
+    def test_t5f_recorded_essence_is_never_deducted(self):
+        """T5 補充：即使台帳明記 essence，允許清單仍拒絕（fail-closed）。"""
+        eid = "SYNTH-ESSENCE-0001"
+        created, clock = "2030-02-01T08:00:00+00:00", "2030-03-12T02:00:00+00:00"
+        custom = ({"date": "2030-03-01", "not_before": "2030-03-09T02:00:00+00:00",
+                   "nodes": frozenset({eid}), "types": {eid: "essence"},
+                   "bounds": {eid: "2030-03-08T08:00:00+00:00"}},)
+        self.assertIn(eid, CLI.approved_retirement_ids(cohorts=custom))
+        src = self._node(eid, "essence", created)
+        ev = self._dorm(eid, "essence", created, clock)
+        self.assertFalse(CLI._is_ledger_value_dormancy(
+            ev, custom, [src], [], clock), "essence 即使入帳亦不得扣除")
+        result = CLI.assess(
+            new_events=[ev], prompt_diffs=[], key_node="KEY",
+            weak_before=0, weak_after=1, graph_nodes=399,
+            expected_retirement=CLI.approved_retirement_ids(cohorts=custom),
+            elevation_nodes=[src], elevation_edges=[],
+            source_lifecycle_nodes=[src], evaluation_time=clock,
+            cohorts=custom)
+        self.assertTrue(list(result), "essence 入帳仍須 FAIL")
+        self.assertEqual(list(result.ledger_value_dormancies), [])
+
+    def test_t6_recorded_value_still_deducted(self):
+        """T6：台帳 value（未列 types，預設 value）滿 30 天 ⇒ 照舊全綠。"""
+        nid, created, clock = (self.VALUE_NID, self.VALUE_CREATED,
+                               self.VALUE_CLOCK)
+        src = self._node(nid, "value", created, content="合成價值甲")
+        ev = self._dorm(nid, "value", created, clock)
+        self.assertTrue(CLI._is_ledger_value_dormancy(
+            ev, None, [src], [], clock), "台帳 value 滿 30 天必須直接判定 True")
+        result = self._assess([ev], [src], clock=clock)
+        self.assertEqual(list(result), [], "台帳 value 休眠不得報任何失敗項：%s" % list(result))
+        self.assertEqual(list(result.ledger_value_dormancies), [nid])
+        self.assertEqual(
+            CLI.ledger_dormancy_projection_items([nid], [src], [src]),
+            {"agent_synth": ["- [value] 合成價值甲"]})
+        header, stay = "本期浮現\n", "- [value] 留下的價值\n"
+        before = header + stay + "- [value] 我隐约觉得「合成價值甲」\n"
+        after = header + stay
+        self.assertEqual(CLI._ledger_dormancy_weak_credit([nid], [src]), 1)
+        self.assertTrue(CLI.prompt_diff_is_expected_with_dormancy_carveout(
+            {"before_weak": 1, "after_weak": 0}, 0, ["- [value] 合成價值甲"],
+            before, after), "value 休眠 carve-out 必須放行")
+
+
 class TestDormancyProjectionCarveout(unittest.TestCase):
     """守衛：EVAL-CLI-DORMANCY-PROJECTION-CARVEOUT —— 台帳核准休眠退出投影的精確 carve-out。
 
